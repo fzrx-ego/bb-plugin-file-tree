@@ -56,7 +56,7 @@ export async function revealInFinder(
     await execFileAsync("xdg-open", [absolute]);
     return { ok: true };
   } catch (cause) {
-    return fail(cause, "Could not open in Finder.");
+    return fail(cause, "Could not open in file manager.");
   }
 }
 

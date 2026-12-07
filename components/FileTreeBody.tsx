@@ -166,14 +166,22 @@ function TreeRow({
     relativePath: entry.relativePath,
   };
 
-  const openInFinder = () => {
+  const platform = typeof navigator === "undefined" ? "" : navigator.platform;
+  const fileManagerLabel = /^Win/i.test(platform)
+    ? "Открыть в проводнике"
+    : /^Mac/i.test(platform) ? "Open in Finder" : "Open in file manager";
+  const fileManagerError = /^Win/i.test(platform)
+    ? "Не удалось открыть в проводнике."
+    : /^Mac/i.test(platform) ? "Could not open in Finder." : "Could not open in file manager.";
+
+  const openInFileManager = () => {
     void rpc
       .call("revealInFinder", osPath)
       .then((result) => {
         if (!result.ok) toast.error(result.message);
       })
       .catch(() => {
-        toast.error("Could not open in Finder.");
+        toast.error(fileManagerError);
       });
   };
 
@@ -295,9 +303,9 @@ function TreeRow({
             </ContextMenuItem>
           ) : null}
           <ContextMenuSeparator />
-          <ContextMenuItem onSelect={openInFinder}>
+          <ContextMenuItem onSelect={openInFileManager}>
             <Icon name="FolderOpen" className="size-4" />
-            Open in Finder
+            {fileManagerLabel}
           </ContextMenuItem>
           <ContextMenuItem onSelect={copyFile}>
             <Icon name="FileAttachment" className="size-4" />

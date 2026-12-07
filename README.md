@@ -24,14 +24,14 @@ Or search **File Tree** in BB Community.
 - In a thread or on the New Thread page, click a file to open BB's default preview. On the New Thread page BB previews only files of the thread environment; open a file of another project from a thread.
 - Right-click a file to open it in the external editor when the current BB page has no preview panel.
 - Right-click a Markdown file and choose Open in preview to see it in BB's standard preview when Markdown PRO would open it in its editor.
-- Right-click to add the absolute path to an open chat draft, create a blank `.md` in that folder, delete a file, copy a relative or absolute path, copy the file itself, or reveal it in Finder. When several drafts are open, choose the target in the file menu. Right-click the root name at the top of the tree to create the file there. A new markdown file is named `untitled.md` (or `untitled-2.md`, …) and opens in the external editor so you can paste into it. Delete asks for confirmation and only applies to files, not folders.
+- Right-click to add the absolute path to an open chat draft, create a blank `.md` in that folder, delete a file, copy a relative or absolute path, copy the file itself, or reveal it in the system file manager. When several drafts are open, choose the target in the file menu. Right-click the root name at the top of the tree to create the file there. A new markdown file is named `untitled.md` (or `untitled-2.md`, …) and opens in the external editor so you can paste into it. Delete asks for confirmation and only applies to files, not folders.
 - File links to documents in the current thread storage also have a reveal-in-tree button, including PDF and ZIP links with descriptive labels.
 - Shortened folder paths such as `AI-Adoption/External-Talks` and `AI-Adoption` receive the same button when the folder exists under a search root. Folder links reveal their absolute target in the tree. Buttons belong to their thread pane and remain independent when another pane closes.
 - Paths written in chat can jump the tree to that file, and so do bare file names like `AGENTS-base.md`. Search roots (default `~/Documents`) cover folders outside the current checkout.
 - Open **Изменения чата · Git** above the tree. **Этот чат** lists completed file-change events that BB recorded for the current thread. **Git этой папки** reads the pinned folder's Git index and working tree and shows the repository stash. Click a path to reveal it. Shell-only writes can appear in the Git view even when BB recorded no file-change event.
 - When the Review Artifacts plugin is installed and enabled, **Файлы** and **Артефакты** at the bottom of the right panel switch between the tree and its panel. Without it the switch is hidden.
 
-Copy File uses the macOS or Windows file clipboard. Open in Finder uses macOS `open -R`. These actions are available for files on this computer.
+Copy File uses the macOS or Windows file clipboard. The file manager menu detects the operating system: **Открыть в проводнике** on Windows (Explorer), **Open in Finder** on macOS, and **Open in file manager** on other platforms. These actions are available for files on this computer.
 
 ## Settings
 

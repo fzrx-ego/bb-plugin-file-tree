@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-file-tree",
-  "version": "0.19.16",
+  "version": "0.19.17",
   "type": "module",
   "engines": {
     "bb": ">=0.43.4",
@@ -8,7 +8,7 @@
   },
   "bb": {
     "name": "File Tree",
-    "description": "Shows a pinned file tree across BB threads. Search, preview, add paths to chat, or reveal files in Finder.",
+    "description": "Keep a file tree across BB threads. Search, preview, add paths to chat, or open files in your system file manager.",
     "branding": {
       "icon": "./icons/folder-tree.svg"
     },
@@ -55,5 +55,14 @@
     "typecheck": "tsc --noEmit -p .",
     "test": "bun test --isolate",
     "icons:generate": "node scripts/vendor-icons.mjs"
+  },
+  "keywords": [
+    "bb-plugin",
+    "files",
+    "folders",
+    "search"
+  ],
+  "bbMarketplace": {
+    "category": "file-viewers-and-editors"
   }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.17 · 2026-12-07
+
+- Detect the operating system for the file manager menu: «Открыть в проводнике» on Windows, Open in Finder on macOS, and Open in file manager on other platforms.
+- Use platform-appropriate error messages when opening the file manager.
+
 ## 0.19.16 — 2026-11-28
 
 - Show folder sizes with the **Размеры папок** ruler toggle in the toolbar; off by default, measured one folder at a time per host and cached for ten minutes.
