@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-file-tree",
-  "version": "0.19.18",
+  "version": "0.19.19",
   "type": "module",
   "engines": {
     "bb": ">=0.43.4",

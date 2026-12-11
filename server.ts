@@ -50,7 +50,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     showChangesPanel: {
       type: "boolean",
       label: "Показывать блок «Изменения чата · Git»",
-      default: true,
+      default: false,
     },
     showSkipped: {
       type: "boolean",

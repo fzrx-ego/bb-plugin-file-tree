@@ -292,7 +292,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   return {
     folderColors,
     settingsLoading,
-    showChangesPanel: values?.showChangesPanel !== false,
+    showChangesPanel: values?.showChangesPanel === true,
     active,
     isRerooted: rerooted !== null,
     dirs: visibleDirs,

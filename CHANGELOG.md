@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.19.19 · 2026-12-11
+
+- Hide the **Изменения чата · Git** panel by default. Turn it on with **Показывать блок «Изменения чата · Git»** (`showChangesPanel`) in the plugin settings; an explicitly enabled setting stays on.
+
 ## 0.19.18 · 2026-12-11
 
 - Replace **Open in external editor** with **Open in default app**: the file opens in the app the system assigns to its type, the same as a double-click in Finder or Explorer (`open` on macOS, `Invoke-Item` on Windows, `xdg-open` on Linux). A file on another computer still opens through BB's external opener.
