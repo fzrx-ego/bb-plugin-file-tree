@@ -290,6 +290,18 @@ export const rpcContract = defineRpcContract({
       z.object({ ok: z.literal(false), message: z.string() }),
     ]),
   },
+  openWithDefaultApp: {
+    input: z
+      .object({
+        rootId: z.string().min(1),
+        relativePath: z.string(),
+      })
+      .strict(),
+    output: z.discriminatedUnion("ok", [
+      z.object({ ok: z.literal(true) }),
+      z.object({ ok: z.literal(false), message: z.string() }),
+    ]),
+  },
   copyFileToClipboard: {
     input: z
       .object({

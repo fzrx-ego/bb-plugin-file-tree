@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.19.18 · 2026-12-11
+
+- Replace **Open in external editor** with **Open in default app**: the file opens in the app the system assigns to its type, the same as a double-click in Finder or Explorer (`open` on macOS, `Invoke-Item` on Windows, `xdg-open` on Linux). A file on another computer still opens through BB's external opener.
+
 ## 0.19.17 · 2026-12-07
 
 - Detect the operating system for the file manager menu: «Открыть в проводнике» on Windows, Open in Finder on macOS, and Open in file manager on other platforms.

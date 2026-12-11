@@ -60,6 +60,42 @@ export async function revealInFinder(
   }
 }
 
+/**
+ * Open the file with the app the OS assigns to its type, the same as a
+ * double-click in Finder / Explorer / Files.
+ */
+export async function openWithDefaultApp(
+  input: WorkspacePathInput,
+): Promise<OsActionResult> {
+  let absolute: string;
+  try {
+    absolute = await resolveExisting(input);
+  } catch (cause) {
+    return fail(cause, "That path is not on disk.");
+  }
+
+  try {
+    if (process.platform === "darwin") {
+      await execFileAsync("open", [absolute]);
+      return { ok: true };
+    }
+    if (process.platform === "win32") {
+      await execFileAsync("powershell.exe", [
+        "-NoProfile",
+        "-Command",
+        "Invoke-Item",
+        "-LiteralPath",
+        absolute,
+      ]);
+      return { ok: true };
+    }
+    await execFileAsync("xdg-open", [absolute]);
+    return { ok: true };
+  } catch (cause) {
+    return fail(cause, "Could not open the file in its default app.");
+  }
+}
+
 const COPY_FILE_APPLESCRIPT = `
 on run argv
   set the clipboard to (POSIX file (item 1 of argv))

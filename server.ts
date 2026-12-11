@@ -8,7 +8,7 @@ import type { PathProbe } from "./src/reveal";
 import { createBlankMarkdown } from "./src/blank-markdown";
 import { deleteFile } from "./src/delete-file";
 import { invalidateListings, listDir } from "./src/listing";
-import { copyFileToClipboard, revealInFinder } from "./src/os-actions";
+import { copyFileToClipboard, openWithDefaultApp, revealInFinder } from "./src/os-actions";
 import { resolveRoot } from "./src/roots";
 import {
   makeSearchRootsGetter,
@@ -176,6 +176,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     revealInFinder: async (input) => {
       if (!await onThisComputer(input.rootId)) return { ok: false, message: "This file is on another computer." };
       return revealInFinder(input);
+    },
+    openWithDefaultApp: async (input) => {
+      if (!await onThisComputer(input.rootId)) return { ok: false, message: "This file is on another computer." };
+      return openWithDefaultApp(input);
     },
     copyFileToClipboard: async (input) => {
       if (!await onThisComputer(input.rootId)) return { ok: false, message: "This file is on another computer." };

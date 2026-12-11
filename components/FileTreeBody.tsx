@@ -149,10 +149,22 @@ function TreeRow({
     if (!opened) toast.error("Open a thread or New Thread page to preview files.");
   };
 
+  // Same as a double-click in Finder / Explorer: the OS picks the app by file
+  // type. A file on another computer falls back to bb's external opener.
   const openExternal = () => {
-    if (!openWorkspaceFile(overlayNavigate, workspace, entry.relativePath, undefined, "external")) {
-      toast.error("Could not open the file in an external editor.");
-    }
+    void rpc
+      .call("openWithDefaultApp", { rootId: workspace.rootId, relativePath: entry.relativePath })
+      .then((result) => {
+        if (result.ok) return;
+        if (result.message === "This file is on another computer."
+          && openWorkspaceFile(overlayNavigate, workspace, entry.relativePath, undefined, "external")) {
+          return;
+        }
+        toast.error(result.message);
+      })
+      .catch(() => {
+        toast.error("Could not open the file in its default app.");
+      });
   };
 
   const addToChat = (targetKey: string) => {
@@ -286,7 +298,7 @@ function TreeRow({
           {!isDir ? (
             <ContextMenuItem onSelect={openExternal}>
               <Icon name="FolderOpen" className="size-4" />
-              Open in external editor
+              Open in default app
             </ContextMenuItem>
           ) : null}
           <ContextMenuItem onSelect={createBlankMd}>
