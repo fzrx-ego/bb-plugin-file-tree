@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.20 · 2026-12-11
+
+- Keep chat reveal clicks queued until the tree is ready, and let the latest selection own the tree and preview.
+- Reconcile chat path buttons after text edits, remounts, filesystem notifications, and window focus without polling.
+- Preserve preview navigation when another view of the same thread closes. Chat links and tree rows share typed file targets and explicit opening errors.
+
 ## 0.19.19 · 2026-12-11
 
 - Hide the **Изменения чата · Git** panel by default. Turn it on with **Показывать блок «Изменения чата · Git»** (`showChangesPanel`) in the plugin settings; an explicitly enabled setting stays on.

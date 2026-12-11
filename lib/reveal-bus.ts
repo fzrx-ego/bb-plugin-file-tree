@@ -1,36 +1,47 @@
-/**
- * One-slot hand-off between the chat content script (which knows the path
- * string) and the mounted tree (which knows the thread and can expand it).
- *
- * The request is kept pending until a subscriber takes it: clicking a path
- * usually *opens* the rail, so the tree mounts after the request is made.
- */
+/** Latest chat reveal stays queued until a ready tree completes it. */
 export interface RevealRequest { path: string; threadId: string }
-type RevealListener = (request: RevealRequest) => void;
+export interface RevealDelivery { generation: number; acknowledge(): void }
+type RevealListener = (request: RevealRequest, delivery: RevealDelivery) => void;
 
 const listeners = new Set<RevealListener>();
-let pending: RevealRequest | null = null;
+const delivered = new Map<RevealListener, number>();
+let generation = 0;
+let pending: { request: RevealRequest; generation: number } | null = null;
+
+export function currentRevealGeneration(): number { return generation; }
+
+/** Every newer navigation intent cancels older asynchronous reveals. */
+export function supersedeReveal(): number {
+  pending = null;
+  return ++generation;
+}
+
+function deliver(listener: RevealListener): void {
+  const record = pending;
+  if (!listeners.has(listener) || record === null || delivered.get(listener) === record.generation) return;
+  delivered.set(listener, record.generation);
+  listener(record.request, {
+    generation: record.generation,
+    acknowledge: () => {
+      if (listeners.has(listener) && pending === record) pending = null;
+    },
+  });
+}
 
 export function requestReveal(rawPath: string, threadId: string): void {
   const path = rawPath.trim();
   if (path === "") return;
-  const request = { path, threadId };
-  if (listeners.size === 0) {
-    pending = request;
-    return;
-  }
-  pending = null;
-  for (const listener of Array.from(listeners)) listener(request);
+  pending = { request: { path, threadId }, generation: supersedeReveal() };
+  for (const listener of Array.from(listeners)) deliver(listener);
 }
 
 export function subscribeReveal(listener: RevealListener): () => void {
   listeners.add(listener);
-  if (pending !== null) {
-    const request = pending;
-    pending = null;
-    listener(request);
-  }
+  // React may replace an effect before this turn ends. Replay unfinished work
+  // to the surviving subscriber, including requests delivered before unmount.
+  queueMicrotask(() => deliver(listener));
   return () => {
     listeners.delete(listener);
+    delivered.delete(listener);
   };
 }

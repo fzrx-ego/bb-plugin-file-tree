@@ -1,7 +1,33 @@
 import type { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Workspace } from "../contract";
+import { supersedeReveal } from "./reveal-bus";
 
 type Navigate = ReturnType<typeof useBbNavigate>;
+type FileTarget = Parameters<Navigate["experimental_openFilePreview"]>[0];
+
+/** Chat links and tree rows share the same typed target and failure handling. */
+export function openFileTarget(
+  navigate: Navigate | null,
+  options: FileTarget,
+  report: (message: string) => void = () => undefined,
+  via: "preview" | "external" = "preview",
+): boolean {
+  supersedeReveal();
+  if (navigate === null) {
+    report("open unavailable: this BB surface has no file preview navigation");
+    return false;
+  }
+  try {
+    const opened = via === "external"
+      ? navigate.experimental_openFileExternally(options)
+      : navigate.experimental_openFilePreview(options);
+    report(`open ${via} ${JSON.stringify(options.target)} -> ${opened}`);
+    return opened;
+  } catch (cause) {
+    report(`open threw: ${cause instanceof Error ? cause.message : String(cause)}`);
+    return false;
+  }
+}
 
 /**
  * Open a file in bb's shared preview panel.
@@ -9,10 +35,9 @@ type Navigate = ReturnType<typeof useBbNavigate>;
  * A reveal can re-root the tree onto another project, and that root is not the
  * thread's environment — its `environmentId` is null. A workspace target built
  * from such a root resolves the relative path against the thread's own
- * checkout, where the file does not exist, and bb opens a tab reading "Failed
- * to load file" rather than refusing, so there is nothing left to fall back
- * from. Only a root that really is this thread's environment may use the
- * workspace target; every other root goes to the host by absolute path.
+ * checkout, where the file does not exist. Only a root that really is this
+ * thread's environment may use the workspace target; every other root goes
+ * to the host by absolute path. One identity is used for each open request.
  */
 export function openWorkspaceFile(
   navigate: Navigate | null,
@@ -21,40 +46,19 @@ export function openWorkspaceFile(
   report: (message: string) => void = () => undefined,
   via: "preview" | "external" = "preview",
 ): boolean {
-  if (navigate === null) {
-    report("open unavailable: this BB surface has no file preview navigation");
-    return false;
-  }
   const root = workspace.rootPath.replace(/\/+$/u, "");
   const absolutePath = relativePath === "" ? root : `${root}/${relativePath}`;
   const environmentId = workspace.environmentId;
-  try {
-    if (environmentId !== null && environmentId !== "") {
-      const workspaceTarget = {
-        target: { kind: "workspace" as const, environmentId, path: relativePath },
-        location: null,
-      };
-      const opened =
-        via === "external"
-          ? navigate.experimental_openFileExternally(workspaceTarget)
-          : navigate.experimental_openFilePreview(workspaceTarget);
-      report(`open ${via} workspace ${environmentId} ${relativePath} -> ${opened}`);
-      if (opened) return true;
-    }
-    const hostTarget = {
-      target: { kind: "host" as const, hostId: workspace.hostId, path: absolutePath },
+  if (environmentId !== null && environmentId !== "") {
+    return openFileTarget(navigate, {
+      target: { kind: "workspace", environmentId, path: relativePath },
       location: null,
-    };
-    const opened =
-      via === "external"
-        ? navigate.experimental_openFileExternally(hostTarget)
-        : navigate.experimental_openFilePreview(hostTarget);
-    report(`open ${via} host ${workspace.hostId} ${absolutePath} -> ${opened}`);
-    return opened;
-  } catch (cause) {
-    report(`open threw: ${cause instanceof Error ? cause.message : String(cause)}`);
-    return false;
+    }, report, via);
   }
+  return openFileTarget(navigate, {
+    target: { kind: "host", hostId: workspace.hostId, path: absolutePath },
+    location: null,
+  }, report, via);
 }
 
 /**

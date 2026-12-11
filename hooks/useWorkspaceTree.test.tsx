@@ -11,6 +11,7 @@ import { createDirectoryWatchManager as createWatchManager } from "../src/direct
 import { statHostPath } from "../src/host-listing";
 import { listHostDirectory } from "../src/host-listing";
 import { visibleDirectories } from "../lib/visible-directories";
+import { requestReveal, supersedeReveal } from "../lib/reveal-bus";
 
 function createDirectoryWatchManager(
   emit: Parameters<typeof createWatchManager>[0],
@@ -39,26 +40,37 @@ const errors: unknown[] = [];
 let watchManager: ReturnType<typeof createDirectoryWatchManager>;
 let overrideList: ((input: any) => Promise<any>) | null = null;
 let overrideStat: ((input: any) => Promise<any>) | null = null;
+let overrideResolve: ((input: any) => Promise<any>) | null = null;
+let overridePaths: ((input: any) => Promise<any>) | null = null;
+let overrideAnchors: ((input: any) => Promise<any>) | null = null;
+let previewResult: boolean | Error = true;
 const rpc = { call: async (method: string, input: any) => {
   calls.push({ method, input });
   if (method === "clientLog") return { ok: true };
-  if (method === "resolvePaths") return { known: input.paths };
-  if (method === "resolveFileAnchors") return { fixes: [] };
+  if (method === "resolvePaths") return overridePaths ? overridePaths(input) : { known: input.paths };
+  if (method === "resolveFileAnchors") return overrideAnchors ? overrideAnchors(input) : { fixes: [] };
   if (method === "syncDirectoryWatch") {
     const reset = await watchManager.update({ ...input, rootPath });
     return { ok: true, reset };
   }
   if (method === "statPath") return overrideStat ? overrideStat(input) : statHostPath(rootPath, input.relativePath);
   if (method === "resolveInRoot") {
+    if (overrideResolve) return overrideResolve(input);
     const target = await statHostPath(rootPath, input.path);
     return target ? { ok: true, relativePath: input.path, isDirectory: target.isDirectory, root: null } : { ok: false, message: "missing" };
   }
+  if (method === "resolveInWorkspace" && overrideResolve) return overrideResolve(input);
+  if (method === "resolveInWorkspace") return { ok: true, relativePath: input.path, isDirectory: false, root: null };
+  if (method === "workspaceForThread") return { ok: true, workspace };
   if (method === "listDir") return overrideList ? overrideList(input) : listHostDirectory(rootPath, input.relativePath, input.showSkipped);
   throw new Error(`unexpected RPC ${method}`);
 } };
 mock.module("@get-bb/plugin-sdk/app", () => ({
   useRpc: () => freshSdkIdentities ? { call: rpc.call } : rpc,
-  useBbNavigate: () => ({ experimental_openFilePreview: () => true }),
+  useBbNavigate: () => ({ experimental_openFilePreview: () => {
+    if (previewResult instanceof Error) throw previewResult;
+    return previewResult;
+  } }),
   useSettings: () => ({ values: { showSkipped }, isLoading: false }),
   useRealtimeConnectionState: () => connection,
   useRealtime: (_channel: string, fn: (payload: unknown) => void) => {
@@ -70,8 +82,9 @@ const { useWorkspaceTree } = await import("./useWorkspaceTree");
 let model: ReturnType<typeof useWorkspaceTree>;
 let mounted: Root | null = null;
 let enabled = true;
+let rootReady = true;
 let workspace = { rootId: "root-1", rootPath: "", rootName: "Test", hostId: "host-1", environmentId: null };
-function App() { model = useWorkspaceTree(workspace, enabled); return createElement("div", null, Object.entries(model.dirs).map(([key, state]) => createElement("p", { key }, state.status === "ready" ? state.entries.map((e) => e.name).join(",") : state.status))); }
+function App() { model = useWorkspaceTree(rootReady ? workspace : null, enabled); return createElement("div", null, Object.entries(model.dirs).map(([key, state]) => createElement("p", { key }, state.status === "ready" ? state.entries.map((e) => e.name).join(",") : state.status))); }
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function flush(ms = 20) { await act(async () => { await delay(ms); }); }
 async function until(predicate: () => boolean) {
@@ -79,10 +92,10 @@ async function until(predicate: () => boolean) {
   assert.ok(predicate(), document.body.textContent ?? "no DOM");
 }
 function names(directory = "") { const state = model.dirs[directory]; return state?.status === "ready" ? state.entries.map((e) => e.name) : []; }
-async function setup(strict = false) {
+async function setup(strict = false, ready = true) {
   rootPath = await mkdtemp(path.join(os.tmpdir(), "file-tree-react-"));
   workspace = { ...workspace, rootId: "root-1", rootPath };
-  calls.length = 0; errors.length = 0; enabled = true; connection = "connected"; showSkipped = false; overrideList = null; overrideStat = null;
+  calls.length = 0; errors.length = 0; enabled = true; rootReady = ready; connection = "connected"; showSkipped = false; overrideList = null; overrideStat = null; overrideResolve = null; overridePaths = null; overrideAnchors = null; previewResult = true;
   watchManager = createDirectoryWatchManager(async (payload) => { for (const fn of subscribers) fn(payload); }, (e) => errors.push(e), () => ({ dispose: async () => {} }), { leaseMs: 90_000, batchMs: 30 });
   const container = document.createElement("main"); document.body.append(container);
   mounted = createRoot(container);
@@ -91,6 +104,7 @@ async function setup(strict = false) {
 }
 async function rerender() { await act(async () => { mounted!.render(createElement(App)); }); await flush(); }
 afterEach(async () => {
+  supersedeReveal();
   if (mounted) await act(async () => { mounted!.unmount(); });
   freshSdkIdentities = false;
   mounted = null; watchManager?.dispose(); document.body.innerHTML = "";
@@ -306,4 +320,124 @@ test("chat reveal buttons survive header rerenders with new SDK handle identitie
     assert.deepEqual(reveals, ["/tmp/bridge-summary.md"]);
     assert.equal(calls.filter((c) => c.method === "resolvePaths").length, 1);
   } finally { stop(); }
+});
+
+test("a chat click waits for the tree root to finish loading", async () => {
+  await setup(false, false);
+  await writeFile(path.join(rootPath, "waiting.md"), "");
+  requestReveal("waiting.md", "loading-thread");
+  await flush();
+  rootReady = true;
+  await rerender();
+  await until(() => model.selected === "waiting.md");
+  assert.deepEqual(errors, []);
+});
+
+test("the most recent reveal wins when replies arrive out of order", async () => {
+  await setup();
+  const releases = new Map<string, (value: any) => void>();
+  overrideResolve = (input) => new Promise((resolve) => { releases.set(input.path, resolve); });
+  let first!: ReturnType<typeof model.reveal>;
+  let second!: ReturnType<typeof model.reveal>;
+  await act(async () => { first = model.reveal("older.md"); second = model.reveal("newer.md"); });
+  await act(async () => { releases.get("newer.md")!({ ok: true, relativePath: "newer.md", isDirectory: false, root: null }); await second; });
+  await act(async () => { releases.get("older.md")!({ ok: true, relativePath: "older.md", isDirectory: false, root: null }); await first; });
+  assert.equal(model.selected, "newer.md");
+  assert.equal(await first, null, "a stale reveal must not let its caller open the old preview");
+});
+
+test("a reveal from a previous pinned folder cannot change the current tree", async () => {
+  await setup();
+  let release!: (value: any) => void;
+  overrideResolve = () => new Promise((resolve) => { release = resolve; });
+  let pending!: ReturnType<typeof model.reveal>;
+  await act(async () => { pending = model.reveal("old.md"); });
+  workspace = { ...workspace, rootId: "root-replaced", rootPath: rootPath + "/replacement" };
+  await rerender();
+  await act(async () => { release({ ok: true, relativePath: "old.md", isDirectory: false, root: null }); await pending; });
+  assert.equal(model.selected, null);
+  assert.equal(model.active?.rootId, "root-replaced");
+  assert.equal(await pending, null);
+});
+
+test("a manual file selection cancels a slower pending reveal and its preview", async () => {
+  await setup();
+  let release!: (value: any) => void;
+  overrideResolve = () => new Promise((resolve) => { release = resolve; });
+  let pending!: ReturnType<typeof model.reveal>;
+  await act(async () => { pending = model.reveal("older.md"); });
+  await act(async () => { model.setSelected("clicked.md"); });
+  await act(async () => { release({ ok: true, relativePath: "older.md", isDirectory: false, root: null }); await pending; });
+  assert.equal(model.selected, "clicked.md");
+  assert.equal(await pending, null);
+});
+
+test("a real directory-change notification refreshes a missing chat path", async () => {
+  await setup();
+  const { ChatPathBridge } = await import("../components/ChatPathBridge");
+  const message = document.createElement("div"); message.className = "group/message";
+  message.innerHTML = "<code>new-document.md</code>"; document.body.append(message);
+  let exists = false;
+  overridePaths = async (input) => ({ known: exists ? input.paths : [] });
+  await act(async () => { mounted!.render(createElement(ChatPathBridge, { threadId: "notification-thread" })); });
+  await until(() => calls.some((call) => call.method === "resolvePaths"));
+  assert.equal(message.querySelector("button"), null);
+  exists = true;
+  await act(async () => {
+    for (const fn of subscribers) fn({ watchId: crypto.randomUUID(), rootId: workspace.rootId, relativePaths: [""] });
+  });
+  await until(() => message.querySelector("button[data-file-tree-reveal]") !== null);
+});
+
+test("a repaired chat link shows a visible error when BB declines or throws while opening preview", async () => {
+  await setup();
+  const { ChatPathBridge } = await import("../components/ChatPathBridge");
+  const message = document.createElement("div"); message.className = "group/message";
+  message.innerHTML = '<a href="/missing/preview.md">preview.md</a>'; document.body.append(message);
+  overrideAnchors = async (input) => ({ fixes: input.anchors.map((anchor: any) => ({ ...anchor, hostId: "host-1", absolutePath: "/actual/preview.md", isDirectory: false })) });
+  await act(async () => { mounted!.render(createElement(ChatPathBridge, { threadId: "preview-error-thread" })); });
+  await until(() => message.querySelector("a[data-file-tree-fixed]") !== null);
+  const anchor = message.querySelector("a")!;
+  for (const result of [false, new Error("panel gone")]) {
+    previewResult = result;
+    anchor.click();
+  }
+  assert.deepEqual(errors, ["Could not open the file preview.", "Could not open the file preview."]);
+  assert.ok(calls.some((call) => call.method === "clientLog" && call.input.message.includes("panel gone")));
+});
+
+
+test("a chat reveal survives when the tree remounts after delivery", async () => {
+  await setup();
+  await writeFile(path.join(rootPath, "remounted.md"), "");
+  let release!: (value: any) => void;
+  let resolutions = 0;
+  overrideResolve = async () => {
+    resolutions++;
+    if (resolutions === 1) return new Promise((resolve) => { release = resolve; });
+    return { ok: true, relativePath: "remounted.md", isDirectory: false, root: null };
+  };
+  requestReveal("remounted.md", "remount-after-delivery");
+  await until(() => resolutions === 1);
+  await act(async () => { mounted!.render(createElement(App, { key: "replacement-tree" })); });
+  await until(() => model.selected === "remounted.md");
+  await act(async () => { release({ ok: true, relativePath: "old-response.md", isDirectory: false, root: null }); });
+  assert.equal(model.selected, "remounted.md");
+});
+
+test("a newer direct preview cancels a slower search reveal", async () => {
+  await setup();
+  const { openFileTarget } = await import("../lib/open-preview");
+  let release!: (value: any) => void;
+  overrideResolve = () => new Promise((resolve) => { release = resolve; });
+  let pending!: ReturnType<typeof model.reveal>;
+  await act(async () => { pending = model.reveal("older-search.md"); });
+  let opened: unknown;
+  const navigation = { experimental_openFilePreview: (options: unknown) => { opened = options; return true; } } as Parameters<typeof openFileTarget>[0];
+  const target = { target: { kind: "host" as const, hostId: "host-1", path: "/newer-chat.md" }, location: null };
+  assert.equal(openFileTarget(navigation, target), true);
+  await act(async () => { release({ ok: true, relativePath: "older-search.md", isDirectory: false, root: null }); await pending; });
+  assert.equal(await pending, null);
+  assert.equal(model.selected, null);
+  assert.deepEqual(opened, target);
 });

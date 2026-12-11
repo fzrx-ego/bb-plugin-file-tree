@@ -40,5 +40,13 @@ export function createTimedCache<T>(ttlMs: number) {
       }
       stored.set(key, { value, at: now });
     },
+    invalidate(scope: string, matches: (value: T) => boolean): void {
+      const stored = scopes.get(scope);
+      if (stored === undefined) return;
+      for (const [key, stamp] of stored) {
+        if (matches(stamp.value)) stored.delete(key);
+      }
+      if (stored.size === 0) scopes.delete(scope);
+    },
   };
 }

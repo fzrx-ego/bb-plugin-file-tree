@@ -42,6 +42,19 @@ test("cleanup of an old mount keeps the newer navigator", () => {
   assert.equal(surfaceNavigation("thread-current"), null);
 });
 
+test("closing a second view keeps preview navigation for the surviving view of the same thread", () => {
+  const first = {} as Parameters<typeof registerSurfaceNavigation>[1];
+  const second = {} as Parameters<typeof registerSurfaceNavigation>[1];
+  const stopFirst = registerSurfaceNavigation("shared-thread", first);
+  const stopSecond = registerSurfaceNavigation("shared-thread", second);
+  try {
+    assert.equal(surfaceNavigation("shared-thread"), second);
+    stopSecond();
+    assert.equal(surfaceNavigation("shared-thread"), first);
+  } finally { stopFirst(); stopSecond(); }
+  assert.equal(surfaceNavigation("shared-thread"), null);
+});
+
 test("a refused preview on the New Thread page says to open a thread", () => {
   const navigate = {} as Parameters<typeof registerSurfaceNavigation>[1];
   assert.match(previewFailureMessage(navigate, null), /Open a thread to preview this file/u);

@@ -28,3 +28,13 @@ test("a later remember does not extend an older entry", () => {
   assert.equal(fresh.has("old.md"), false);
   assert.equal(fresh.get("new.md"), "hit");
 });
+
+test("filesystem invalidation drops misses and preserves confirmed paths and other threads", () => {
+  const cache = createTimedCache<boolean>(1_000);
+  cache.remember("first", "existing.md", true, 0);
+  cache.remember("first", "created.md", false, 0);
+  cache.remember("second", "created.md", false, 0);
+  cache.invalidate("first", (exists) => !exists);
+  assert.deepEqual([...cache.recall("first", 10)], [["existing.md", true]]);
+  assert.deepEqual([...cache.recall("second", 10)], [["created.md", false]]);
+});

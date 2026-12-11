@@ -186,6 +186,8 @@ const anchorCache = createTimedCache<AnchorFix | null>(PATH_CACHE_TTL_MS);
 /** One resolve at a time per thread, so a remount waits for the request it aborted. */
 const pathChain = new Map<string, Promise<void>>();
 const anchorChain = new Map<string, Promise<void>>();
+/** A filesystem change invalidates answers from checks already in flight. */
+const cacheVersions = new Map<string, number>();
 
 function after(chain: Map<string, Promise<void>>, scope: string, job: () => Promise<void>): Promise<void> {
   const prev = chain.get(scope) ?? Promise.resolve();
@@ -212,7 +214,7 @@ export function mountChatPathButtons(
   openFixed: FixedOpener,
   report: Reporter = () => undefined,
   scope: Document | Element = document,
-): void {
+): { refresh: () => void } {
   /** path → exists in the workspace. Absent means "not asked yet". */
   const ownedButtons = new Set<Element>();
   const known = verdictCache.recall(threadId);
@@ -269,6 +271,7 @@ export function mountChatPathButtons(
       const key = anchorKey(text, href);
       const fix = anchorFixes.get(key);
       if (fix === undefined) {
+        clearFix(anchor);
         pendingAnchors.set(key, { text, href });
         continue;
       }
@@ -294,12 +297,22 @@ export function mountChatPathButtons(
       const fresh = anchorCache.recall(threadId);
       for (const [key, fix] of fresh) anchorFixes.set(key, fix);
       const still = batch.filter(([key]) => !anchorFixes.has(key));
-      if (still.length === 0) return;
+      if (still.length === 0) {
+        if (!signal.aborted) queueSweep();
+        return;
+      }
+      const version = cacheVersions.get(threadId);
       let fixes: AnchorFix[];
       try {
         fixes = await resolveAnchors(still.map(([, anchor]) => anchor));
-      } catch {
+      } catch (cause) {
         // Leave them unasked rather than caching a transport failure as "fine".
+        report(`anchor check failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+        if (!signal.aborted && pendingAnchors.size > 0) scheduleAnchorFlush();
+        return;
+      }
+      if (version !== cacheVersions.get(threadId)) {
+        if (!signal.aborted) queueSweep();
         return;
       }
       for (const [key] of still) anchorCache.remember(threadId, key, null);
@@ -371,7 +384,10 @@ export function mountChatPathButtons(
         ensureButton(code, path);
         continue;
       }
-      if (verdict === false) continue;
+      if (verdict === false) {
+        code.querySelector(`button[${BUTTON_ATTR}]`)?.remove();
+        continue;
+      }
       pending.add(path);
     }
     if (pending.size > 0) scheduleFlush();
@@ -422,12 +438,22 @@ export function mountChatPathButtons(
       const fresh = verdictCache.recall(threadId);
       for (const [path, exists] of fresh) known.set(path, exists);
       const still = batch.filter((path) => !known.has(path));
-      if (still.length === 0) return;
+      if (still.length === 0) {
+        if (!signal.aborted) queueSweep();
+        return;
+      }
+      const version = cacheVersions.get(threadId);
       let resolved: Set<string>;
       try {
         resolved = await validate(still);
-      } catch {
+      } catch (cause) {
         // Leave them unasked rather than caching a transport failure as "no".
+        report(`path check failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+        if (!signal.aborted && pending.size > 0) scheduleFlush();
+        return;
+      }
+      if (version !== cacheVersions.get(threadId)) {
+        if (!signal.aborted) queueSweep();
         return;
       }
       for (const path of still) verdictCache.remember(threadId, path, resolved.has(path));
@@ -545,7 +571,17 @@ export function mountChatPathButtons(
     );
     if (relevant) queueSweep();
   });
-  observer.observe(scope.nodeType === Node.DOCUMENT_NODE ? (scope as Document).body : scope, { childList: true, subtree: true, attributes: true, attributeFilter: ["href"] });
+  observer.observe(scope.nodeType === Node.DOCUMENT_NODE ? (scope as Document).body : scope, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["href"] });
+  const refresh = (): void => {
+    if (signal.aborted) return;
+    cacheVersions.set(threadId, (cacheVersions.get(threadId) ?? 0) + 1);
+    verdictCache.invalidate(threadId, () => true);
+    anchorCache.invalidate(threadId, () => true);
+    known.clear();
+    anchorFixes.clear();
+    queueSweep();
+  };
+  window.addEventListener("focus", refresh, { signal });
   signal.addEventListener(
     "abort",
     () => {
@@ -562,4 +598,5 @@ export function mountChatPathButtons(
   );
 
   queueSweep();
+  return { refresh };
 }

@@ -2,7 +2,7 @@ import { parseFolderColors } from "@/lib/folder-colors";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRpc, useSettings } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import { subscribeReveal } from "@/lib/reveal-bus";
+import { currentRevealGeneration, supersedeReveal, subscribeReveal } from "@/lib/reveal-bus";
 import { includeRevealedChild, type VisibleReveal } from "@/lib/visible-reveal";
 import { useLiveDirectories } from "./useLiveDirectories";
 import { visibleDirectories } from "@/lib/visible-directories";
@@ -44,6 +44,16 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   const [visibleReveal, setVisibleReveal] = useState<VisibleReveal | null>(null);
 
   const pinnedKey = root === null ? "" : `${root.hostId}\n${root.rootPath}`;
+  const revealSequence = useRef(0);
+  const revealContext = useRef({ root, rpc, pinnedKey });
+  revealContext.current = { root, rpc, pinnedKey };
+  const previousRevealRoot = useRef(pinnedKey);
+  useEffect(() => {
+    if (previousRevealRoot.current !== "" && previousRevealRoot.current !== pinnedKey) supersedeReveal();
+    previousRevealRoot.current = pinnedKey;
+    if (!enabled) supersedeReveal();
+    return () => { revealSequence.current += 1; };
+  }, [pinnedKey, enabled]);
   useEffect(() => {
     setRerooted(null);
     setExpanded(new Set([""]));
@@ -139,19 +149,26 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   const reveal = useCallback(
     async (
       rawPath: string,
-      options?: { threadId?: string },
+      options?: { threadId?: string; generation?: number },
     ): Promise<Revealed | null> => {
       const current = activeRef.current;
       if (current === null) return null;
+      const navigation = options?.generation ?? supersedeReveal();
+      const request = ++revealSequence.current;
+      const { rpc, pinnedKey: startingKey } = revealContext.current;
+      const isCurrent = () => navigation === currentRevealGeneration() && request === revealSequence.current &&
+        startingKey === revealContext.current.pinnedKey && current.rootId === activeRef.current?.rootId;
       let resolved;
       try {
         resolved = options?.threadId === undefined
           ? await rpc.call("resolveInRoot", { rootId: current.rootId, path: rawPath })
           : await rpc.call("resolveInWorkspace", { threadId: options.threadId, path: rawPath });
       } catch (cause) {
+        if (!isCurrent()) return null;
         toast.error(cause instanceof Error ? cause.message : String(cause));
         return null;
       }
+      if (!isCurrent()) return null;
       if (!resolved.ok) {
         toast.error(resolved.message);
         return null;
@@ -163,12 +180,14 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
       } else if (options?.threadId !== undefined) {
         try {
           const threadRoot = await rpc.call("workspaceForThread", { threadId: options.threadId });
+          if (!isCurrent()) return null;
           if (!threadRoot.ok) {
             toast.error("The thread workspace is unavailable.");
             return null;
           }
           landedIn = threadRoot.workspace;
         } catch (cause) {
+          if (!isCurrent()) return null;
           toast.error(cause instanceof Error ? cause.message : String(cause));
           return null;
         }
@@ -176,7 +195,8 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
         landedIn = current;
       }
 
-      const isPinned = root !== null && landedIn.hostId === root.hostId && landedIn.rootPath === root.rootPath;
+      const pinned = revealContext.current.root;
+      const isPinned = pinned !== null && landedIn.hostId === pinned.hostId && landedIn.rootPath === pinned.rootPath;
       setRerooted(isPinned ? null : landedIn);
       setVisibleReveal({
         rootId: landedIn.rootId,
@@ -191,12 +211,17 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
       setSelected(resolved.relativePath);
       return { workspace: landedIn, relativePath: resolved.relativePath, isDirectory: resolved.isDirectory };
     },
-    [root, rpc],
+    [],
   );
 
-  useEffect(() => subscribeReveal(({ path, threadId }) => {
-    void reveal(path, { threadId });
-  }), [reveal]);
+  useEffect(() => {
+    // A mounted panel may still be loading its root, or be hidden. Keep the
+    // click queued until the tree can actually accept it.
+    if (!enabled || activeRootId === "") return;
+    return subscribeReveal(({ path, threadId }, delivery) => {
+      void reveal(path, { threadId, generation: delivery.generation }).then(delivery.acknowledge);
+    });
+  }, [activeRootId, enabled, reveal]);
 
   const toggleDir = useCallback((relativePath: string) => {
     const current = activeRef.current;
@@ -277,6 +302,8 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   }, [loadDir]);
 
   const reload = useCallback(() => {
+    supersedeReveal();
+    revealSequence.current += 1;
     setVisibleReveal(null);
     if (rerooted !== null) {
       setRerooted(null);
@@ -289,6 +316,12 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     for (const path of visibleDirectories(expanded)) void loadDir(current, path);
   }, [expanded, loadDir, rerooted]);
 
+  const selectPath = useCallback((path: string | null) => {
+    supersedeReveal();
+    revealSequence.current += 1;
+    setSelected(path);
+  }, []);
+
   return {
     folderColors,
     settingsLoading,
@@ -298,7 +331,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     dirs: visibleDirs,
     expanded,
     selected,
-    setSelected,
+    setSelected: selectPath,
     reveal,
     toggleDir,
     showCreated,

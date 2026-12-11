@@ -1,8 +1,11 @@
 import { useEffect, useRef } from "react";
-import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { chatScopeFromHeader, mountChatPathButtons } from "@/lib/chat-path-buttons";
 import { registerSurfaceNavigation } from "@/lib/surface-navigation";
 import type { rpcContract } from "../contract";
+import { directoryChangeSchema } from "../directory-change";
+import { openFileTarget, previewFailureMessage } from "@/lib/open-preview";
+import { toast } from "sonner";
 
 /**
  * Drives the chat path scanner, which needs RPC and a thread.
@@ -22,6 +25,10 @@ export function ChatPathBridge({ threadId }: { threadId: string }) {
 
   const runtime = useRef({ rpc, navigate });
   runtime.current = { rpc, navigate };
+  const bridge = useRef<ReturnType<typeof mountChatPathButtons> | null>(null);
+  useRealtime("directoriesChanged", (payload) => {
+    if (directoryChangeSchema.safeParse(payload).success) bridge.current?.refresh();
+  });
 
   useEffect(() => registerSurfaceNavigation(threadId, navigate), [navigate, threadId]);
 
@@ -29,7 +36,7 @@ export function ChatPathBridge({ threadId }: { threadId: string }) {
     const marker = mountPoint.current;
     if (marker === null) return;
     const controller = new AbortController();
-    mountChatPathButtons(
+    bridge.current = mountChatPathButtons(
       controller.signal,
       threadId,
       async (paths) => {
@@ -46,10 +53,13 @@ export function ChatPathBridge({ threadId }: { threadId: string }) {
       (fix) => {
         // The file is named from another project as often as from this one, so
         // it is addressed by host and absolute path rather than by workspace.
-        runtime.current.navigate.experimental_openFilePreview({
+        const opened = openFileTarget(runtime.current.navigate, {
           target: { kind: "host", hostId: fix.hostId, path: fix.absolutePath },
           location: null,
+        }, (message) => {
+          void runtime.current.rpc.call("clientLog", { message }).catch(console.error);
         });
+        if (!opened) toast.error(previewFailureMessage(runtime.current.navigate, threadId));
       },
       (message) => {
         void runtime.current.rpc.call("clientLog", { message }).catch(() => undefined);
@@ -57,6 +67,7 @@ export function ChatPathBridge({ threadId }: { threadId: string }) {
       chatScopeFromHeader(marker),
     );
     return () => {
+      bridge.current = null;
       controller.abort();
     };
   }, [threadId]);
