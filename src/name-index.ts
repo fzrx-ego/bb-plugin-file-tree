@@ -54,10 +54,12 @@ interface IndexedFile {
 }
 
 /** What a directory contained last time we read it. Names, not absolute paths. */
-interface DirSnap {
+export interface DirSnap {
   mtimeMs: number;
+  checkedAt: number;
   fileNames: string[];
   childNames: string[];
+  allNames?: string[];
 }
 
 interface FileIndex {
@@ -72,6 +74,7 @@ export interface NameHit {
   root: RevealRoot;
 }
 
+let generation = 0;
 let cached: { key: string; index: FileIndex } | null = null;
 /** One walk per burst: parallel candidates share the build, not repeat it. */
 let building: { key: string; promise: Promise<FileIndex> } | null = null;
@@ -143,7 +146,7 @@ async function readDir(node: WalkNode, prev: DirSnap | undefined): Promise<DirRe
     return { node, kind: "missing" };
   }
   if (prev !== undefined && prev.mtimeMs === mtimeMs) {
-    return { node, kind: "reuse", snap: prev };
+    return { node, kind: "reuse", snap: { ...prev, checkedAt: Date.now() } };
   }
   try {
     const entries = await readdir(node.dir, { withFileTypes: true });
@@ -234,8 +237,10 @@ async function buildIndex(
       if (complete) {
         snaps.set(listing.node.dir, {
           mtimeMs: listing.mtimeMs,
+          checkedAt: Date.now(),
           fileNames,
           childNames,
+          allNames: listing.entries.length <= 32 ? listing.entries.map((entry) => entry.name) : undefined,
         });
       }
     }
@@ -261,14 +266,15 @@ async function getIndex(roots: readonly RevealRoot[]): Promise<FileIndex> {
   }
   if (building !== null && building.key === key) return building.promise;
   const previous = cached !== null && cached.key === key ? cached.index : null;
+  const revision = generation;
   const promise = buildIndex(roots, previous).then(
     (index) => {
-      cached = { key, index };
-      building = null;
+      if (revision === generation && building?.promise === promise) cached = { key, index };
+      if (building?.promise === promise) building = null;
       return index;
     },
     (error: unknown) => {
-      building = null;
+      if (building?.promise === promise) building = null;
       throw error;
     },
   );
@@ -515,4 +521,30 @@ export async function searchByQuery(
     });
   }
   return hits;
+}
+
+// Chat may consult snapshots produced by the explicit tree search, within
+// its shorter freshness window. This API never starts the legacy walk.
+const CHAT_SNAPSHOT_TTL = 30_000;
+
+export function readyDirSnap(directory: string): DirSnap | undefined {
+  const snap = cached?.index.snaps.get(directory);
+  return snap && Date.now() - snap.checkedAt < CHAT_SNAPSHOT_TTL ? snap : undefined;
+}
+
+export function readyNameMatches(root: string, basename: string): string[] {
+  if (!cached || Date.now() - cached.index.at >= CHAT_SNAPSHOT_TTL) return [];
+  return (cached.index.byName.get(basename.toLowerCase()) ?? [])
+    .slice(0, 8)
+    .filter((file) => isInside(root, file.absolutePath))
+    .map((file) => path.relative(root, file.absolutePath));
+}
+
+export function invalidateNameIndex(changed: string): void {
+  if (!cached && !building) return;
+  if (building || (cached && cached.key.split("\n").some((root) => isInside(root, changed) || isInside(changed, root)))) {
+    generation++;
+    cached = null;
+    building = null;
+  }
 }

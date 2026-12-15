@@ -12,11 +12,13 @@ type Session = {
   rootPath: string;
   watchers: Map<string, { absolute: string; watcher: FSWatcher; stamp: string; inode: string }>;
   pending: Set<string>;
+  changed: Set<string>;
+  uncertain: boolean;
   batch?: ReturnType<typeof setTimeout>;
   expiry?: ReturnType<typeof setTimeout>;
 };
 export type WatchRequest = { watchId: string; rootId: string; rootPath: string; relativePaths: string[] };
-export type DirectoryChange = { watchId: string; rootId: string; relativePaths: string[] };
+export type DirectoryChange = { watchId: string; rootId: string; relativePaths: string[]; changedPaths?: string[] };
 
 /** Non-recursive OS watches: no project walk or periodic directory listing. */
 export function createDirectoryWatchManager(
@@ -51,7 +53,10 @@ export function createDirectoryWatchManager(
     // Fixed window also flushes under a continuous stream of file creations.
     session.batch = setTimeout(() => {
       const pending = [...session.pending];
+      const changedPaths = session.uncertain ? undefined : [...session.changed];
       session.pending.clear();
+      session.changed.clear();
+      session.uncertain = false;
       void (async () => {
         const relativePaths: string[] = [];
         for (const relativePath of pending) {
@@ -73,7 +78,7 @@ export function createDirectoryWatchManager(
           }
         }
         if (relativePaths.length && sessions.get(watchId) === session) {
-          await emit({ watchId, rootId: session.rootId, relativePaths });
+          await emit({ watchId, rootId: session.rootId, relativePaths, ...(changedPaths?.length ? { changedPaths } : {}) });
         }
       })().catch(reportError).finally(() => {
         session.batch = undefined;
@@ -105,7 +110,7 @@ export function createDirectoryWatchManager(
     if (disposed) throw new Error("Directory watches disposed");
     const usedElsewhere = [...sessions.values()].reduce((sum, s) => sum + (s === previous ? 0 : s.watchers.size), 0);
     if (usedElsewhere + wanted.size > MAX_WATCHES) throw new Error("Too many expanded file tree folders");
-    const session: Session = previous ?? { rootId: input.rootId, rootPath: input.rootPath, watchers: new Map(), pending: new Set() };
+    const session: Session = previous ?? { rootId: input.rootId, rootPath: input.rootPath, watchers: new Map(), pending: new Set(), changed: new Set(), uncertain: false };
     sessions.set(input.watchId, session);
     try {
       lease ??= retain();
@@ -119,9 +124,11 @@ export function createDirectoryWatchManager(
         if (session.watchers.has(relativePath)) continue;
         const watcher = watch(info.absolute, { recursive: false }, (event, filename) => {
           if (event !== "rename") return; // Content writes do not change tree entries.
-          mark(input.watchId, relativePath);
           // Only the changed branch can have been renamed/replaced.
           const changed = filename === null ? relativePath : [relativePath, filename.toString()].filter(Boolean).join("/");
+          if (filename === null || changed.length > 4096 || session.changed.size >= 256) session.uncertain = true;
+          else session.changed.add(changed);
+          mark(input.watchId, relativePath);
           for (const [child, entry] of session.watchers) {
             if (child !== relativePath && (filename === null || child === changed || child.startsWith(`${changed}/`))) {
               mark(input.watchId, child);
@@ -134,11 +141,13 @@ export function createDirectoryWatchManager(
           watcher.close();
           if (session.watchers.get(relativePath)?.watcher === watcher) session.watchers.delete(relativePath);
           reportError(cause);
+          session.uncertain = true;
           mark(input.watchId, relativePath);
         });
         session.watchers.set(relativePath, { ...info, watcher });
         if (previous) {
           // A previously missing/replaced folder has become watchable again.
+          session.uncertain = true;
           session.pending.add(relativePath);
           void emit({ watchId: input.watchId, rootId: input.rootId, relativePaths: [relativePath] }).catch(reportError);
         }

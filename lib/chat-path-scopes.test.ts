@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { chatScopeFromHeader, mountChatPathButtons } from "./chat-path-buttons";
+import { chatTestTarget, chatTransport, found } from "./chat-path-test-support.test-helper";
 import { subscribeReveal } from "./reveal-bus";
 
 test("folder links and shorthand icons stay with their own thread across remounts", async () => {
@@ -15,16 +16,18 @@ test("folder links and shorthand icons stay with their own thread across remount
   const first = new dom.window.AbortController();
   const second = new dom.window.AbortController();
   const reveals: { path: string; threadId: string }[] = [];
-  const stop = subscribeReveal((request) => reveals.push(request));
+  const stop = subscribeReveal(({ path, threadId }) => reveals.push({ path, threadId }));
   const validations = new Map<string, string[]>();
   try {
     for (const [id, signal] of [["first", first.signal], ["second", second.signal]] as const) {
       const scope = chatScopeFromHeader(document.getElementById(`marker-${id}`)!);
       assert.equal(scope, document.getElementById(id));
-      mountChatPathButtons(signal as AbortSignal, id, async (paths) => {
-        validations.set(id, paths);
-        return new Set(paths);
-      }, async (anchors) => anchors.filter((a) => a.href === folder).map((a) => ({ ...a, absolutePath: folder, hostId: "host", isDirectory: true })), () => assert.fail("a directory must reveal, not open a file preview"), undefined, scope);
+      mountChatPathButtons(signal as AbortSignal, id, chatTransport(async (candidates) => {
+        validations.set(id, candidates.map((candidate) => candidate.href ?? candidate.text));
+        return candidates.map((candidate) => candidate.href === folder
+          ? { status: "found", targets: [chatTestTarget(folder, true)] }
+          : found(candidate, candidate.href ?? folder));
+      }), () => assert.fail("a directory must reveal, not open a file preview"), () => {}, scope);
     }
     const deadline = Date.now() + 3000;
     while ((document.querySelectorAll("button[data-file-tree-reveal]").length !== 3 || !document.querySelector("#folder[data-file-tree-fixed]")) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 30));
@@ -33,12 +36,14 @@ test("folder links and shorthand icons stay with their own thread across remount
     assert.deepEqual(validations.get("first"), [folder, "AI-Adoption/External-Talks"]);
     assert.deepEqual(validations.get("second"), ["/tmp/Varco-Aurency-TMS-API-Reply.md"]);
     (document.querySelector("#folder") as HTMLAnchorElement).click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual(reveals.pop(), { path: folder, threadId: "first" });
     first.abort();
     assert.equal(document.querySelectorAll("#first button[data-file-tree-reveal]").length, 0);
     const remaining = document.querySelector("#file button") as HTMLButtonElement;
     assert.ok(remaining);
     remaining.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual(reveals.pop(), { path: "/tmp/Varco-Aurency-TMS-API-Reply.md", threadId: "second" });
     second.abort();
     assert.equal(document.querySelectorAll("button[data-file-tree-reveal]").length, 0);

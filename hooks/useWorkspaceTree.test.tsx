@@ -1,3 +1,4 @@
+import { found, chatTestTarget } from "../lib/chat-path-test-support.test-helper";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { mock } from "bun:test";
@@ -47,8 +48,15 @@ let previewResult: boolean | Error = true;
 const rpc = { call: async (method: string, input: any) => {
   calls.push({ method, input });
   if (method === "clientLog") return { ok: true };
-  if (method === "resolvePaths") return overridePaths ? overridePaths(input) : { known: input.paths };
-  if (method === "resolveFileAnchors") return overrideAnchors ? overrideAnchors(input) : { fixes: [] };
+  if (method === "checkChatPaths") {
+    if (overridePaths) return overridePaths(input);
+    if (overrideAnchors) return overrideAnchors(input);
+    return { answers: input.candidates.map((candidate: any) => found(candidate)) };
+  }
+  if (method === "releaseChatPaths") return { ok: true };
+  if (method === "chatPathContext") return "test-context";
+  if (method === "confirmChatTarget") return "found";
+  if (method === "listChatFolderPreview") return { entries: [] };
   if (method === "syncDirectoryWatch") {
     const reset = await watchManager.update({ ...input, rootPath });
     return { ok: true, reset };
@@ -66,6 +74,7 @@ const rpc = { call: async (method: string, input: any) => {
   throw new Error(`unexpected RPC ${method}`);
 } };
 mock.module("@get-bb/plugin-sdk/app", () => ({
+  useBbContext: () => ({ projectId: null, threadId: null }),
   useRpc: () => freshSdkIdentities ? { call: rpc.call } : rpc,
   useBbNavigate: () => ({ experimental_openFilePreview: () => {
     if (previewResult instanceof Error) throw previewResult;
@@ -317,8 +326,9 @@ test("chat reveal buttons survive header rerenders with new SDK handle identitie
     assert.equal(anchor.querySelector("button"), original);
     original.dispatchEvent(new dom.window.MouseEvent("pointerup", { bubbles: true }));
     original.click();
+    await until(() => reveals.length === 1);
     assert.deepEqual(reveals, ["/tmp/bridge-summary.md"]);
-    assert.equal(calls.filter((c) => c.method === "resolvePaths").length, 1);
+    assert.equal(calls.filter((c) => c.method === "checkChatPaths").length, 1);
   } finally { stop(); }
 });
 
@@ -378,13 +388,13 @@ test("a real directory-change notification refreshes a missing chat path", async
   const message = document.createElement("div"); message.className = "group/message";
   message.innerHTML = "<code>new-document.md</code>"; document.body.append(message);
   let exists = false;
-  overridePaths = async (input) => ({ known: exists ? input.paths : [] });
+  overridePaths = async (input) => ({ answers: input.candidates.map((candidate: any) => exists ? found(candidate) : { status: "missing", targets: [] }) });
   await act(async () => { mounted!.render(createElement(ChatPathBridge, { threadId: "notification-thread" })); });
-  await until(() => calls.some((call) => call.method === "resolvePaths"));
+  await until(() => calls.some((call) => call.method === "checkChatPaths"));
   assert.equal(message.querySelector("button"), null);
   exists = true;
   await act(async () => {
-    for (const fn of subscribers) fn({ watchId: crypto.randomUUID(), rootId: workspace.rootId, relativePaths: [""] });
+    for (const fn of subscribers) fn({ hostId: workspace.hostId, rootPath: workspace.rootPath, relativePaths: ["new-document.md"] });
   });
   await until(() => message.querySelector("button[data-file-tree-reveal]") !== null);
 });
@@ -394,16 +404,17 @@ test("a repaired chat link shows a visible error when BB declines or throws whil
   const { ChatPathBridge } = await import("../components/ChatPathBridge");
   const message = document.createElement("div"); message.className = "group/message";
   message.innerHTML = '<a href="/missing/preview.md">preview.md</a>'; document.body.append(message);
-  overrideAnchors = async (input) => ({ fixes: input.anchors.map((anchor: any) => ({ ...anchor, hostId: "host-1", absolutePath: "/actual/preview.md", isDirectory: false })) });
+  overrideAnchors = async () => ({ answers: [{ status: "found", repair: true, targets: [chatTestTarget("/actual/preview.md")] }] });
   await act(async () => { mounted!.render(createElement(ChatPathBridge, { threadId: "preview-error-thread" })); });
   await until(() => message.querySelector("a[data-file-tree-fixed]") !== null);
   const anchor = message.querySelector("a")!;
   for (const result of [false, new Error("panel gone")]) {
     previewResult = result;
     anchor.click();
+    await until(() => errors.length === (result === false ? 1 : 2));
   }
   assert.deepEqual(errors, ["Could not open the file preview.", "Could not open the file preview."]);
-  assert.ok(calls.some((call) => call.method === "clientLog" && call.input.message.includes("panel gone")));
+  assert.equal(calls.filter((call) => call.method === "confirmChatTarget").length, 2);
 });
 
 
@@ -440,4 +451,27 @@ test("a newer direct preview cancels a slower search reveal", async () => {
   assert.equal(await pending, null);
   assert.equal(model.selected, null);
   assert.deepEqual(opened, target);
+});
+
+test("chat reveal displays its verified branch before any ancestor listing, with an explicit full-folder action", async () => {
+  await setup();
+  await until(() => model.dirs[""]?.status === "ready");
+  await mkdir(path.join(rootPath, "wide", "child"), { recursive: true });
+  await writeFile(path.join(rootPath, "wide/child/example.md"), "");
+  const before = calls.length;
+  await act(async () => {
+    requestReveal(path.join(rootPath, "wide/child/example.md"), "revealed-thread", {
+      ok: true, relativePath: "wide/child/example.md", isDirectory: false,
+      root: { rootId: workspace.rootId, hostId: workspace.hostId, rootPath: workspace.rootPath, rootName: workspace.rootName },
+    });
+  });
+  await until(() => model.selected === "wide/child/example.md");
+  const state = model.dirs["wide/child"];
+  assert.equal(state?.status, "ready");
+  if (state?.status === "ready") assert.ok(state.entries.some((entry) => entry.relativePath === "wide/child/example.md"));
+  assert.ok(calls.slice(before).every((call) => call.method !== "listDir" || call.input.relativePath === ""));
+  await act(async () => { model.showFolderContents("wide/child"); });
+  await until(() => model.dirs["wide/child"]?.status === "ready" &&
+    calls.slice(before).some((call) => call.method === "listDir" && call.input.relativePath === "wide/child"));
+  await flush();
 });

@@ -1,76 +1,108 @@
-import { useEffect, useRef } from "react";
-import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useEffect, useRef, useState } from "react";
+import { useBbContext, useBbNavigate, useRealtime, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
+import { z } from "zod";
 import { chatScopeFromHeader, mountChatPathButtons } from "@/lib/chat-path-buttons";
 import { registerSurfaceNavigation } from "@/lib/surface-navigation";
-import type { rpcContract } from "../contract";
-import { directoryChangeSchema } from "../directory-change";
+import type { chatContract } from "../chat-search-contract";
 import { openFileTarget, previewFailureMessage } from "@/lib/open-preview";
 import { toast } from "sonner";
 
-/**
- * Drives the chat path scanner, which needs RPC and a thread.
- *
- * `threadId` arrives as a prop from the thread header action rather than from
- * the URL or a context hook. Parsing `/threads/<id>` out of `location` was a
- * guess about the desktop app's routing, and when it did not match the
- * scanner never started at all.
- *
- * The scanner lives for this thread's mount. SDK handle identity changes must
- * not remove a DOM button between pointerdown and click.
- */
+const chatChange = z.object({ hostId: z.string(), rootPath: z.string(), relativePaths: z.array(z.string()).max(256), exact: z.boolean().optional() });
+
 export function ChatPathBridge({ threadId }: { threadId: string }) {
   const mountPoint = useRef<HTMLSpanElement>(null);
-  const rpc = useRpc<typeof rpcContract>();
+  const rpc = useRpc<typeof chatContract>();
   const navigate = useBbNavigate();
+  const { projectId } = useBbContext();
+  const { values } = useSettings();
+  const settingsKey = JSON.stringify([threadId, projectId, values?.searchRoots, values?.treeRoot, values?.showSkipped]);
+  const [identity, setIdentity] = useState<{ key: string; value: string } | null>(null);
+  const context = identity?.key === settingsKey ? identity.value : null;
 
   const runtime = useRef({ rpc, navigate });
   runtime.current = { rpc, navigate };
   const bridge = useRef<ReturnType<typeof mountChatPathButtons> | null>(null);
-  useRealtime("directoriesChanged", (payload) => {
-    if (directoryChangeSchema.safeParse(payload).success) bridge.current?.refresh();
+  useRealtime("chatPathsChanged", (payload) => {
+    const parsed = chatChange.safeParse(payload);
+    if (parsed.success) bridge.current?.refresh(parsed.data);
   });
+  useRealtime("chatPathSettingsChanged", () => {
+    bridge.current?.refresh();
+    setIdentity(null);
+    void runtime.current.rpc.call("chatPathContext", { threadId }).then((value) => {
+      if (value) setIdentity({ key: settingsKey, value });
+    }).catch(() => undefined);
+  });
+  useRealtime("chatPathContextChanged", (payload) => {
+    const event = z.object({ threadId: z.string(), context: z.string() }).safeParse(payload);
+    if (event.success && event.data.threadId === threadId && event.data.context !== context) {
+      bridge.current?.refresh();
+      setIdentity({ key: settingsKey, value: event.data.context });
+    }
+  });
+
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    let last = -Infinity;
+    const refresh = () => {
+      if (!active || pending || Date.now() - last < 5000) return;
+      last = Date.now();
+      pending = true;
+      void runtime.current.rpc.call("chatPathContext", { threadId }).then((value) => {
+        if (active && value) setIdentity({ key: settingsKey, value });
+      }).catch(() => undefined).finally(() => { pending = false; });
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { active = false; window.removeEventListener("focus", refresh); };
+  }, [threadId, settingsKey]);
 
   useEffect(() => registerSurfaceNavigation(threadId, navigate), [navigate, threadId]);
 
   useEffect(() => {
     const marker = mountPoint.current;
-    if (marker === null) return;
+    if (marker === null || !context) return;
     const controller = new AbortController();
+    const clientId = crypto.randomUUID();
+    const request = (requestId: string) => ({ threadId, clientId, requestId });
     bridge.current = mountChatPathButtons(
       controller.signal,
-      threadId,
-      async (paths) => {
-        const { known } = await runtime.current.rpc.call("resolvePaths", { threadId, paths });
-        return new Set(known);
+      context,
+      {
+        check: async (id, candidates) => {
+          const { answers } = await runtime.current.rpc.call("checkChatPaths", { ...request(id), candidates });
+          const activeIdentity = answers.find((answer) => answer.context)?.context;
+          if (activeIdentity && activeIdentity !== context) {
+            if (!controller.signal.aborted) setIdentity({ key: settingsKey, value: activeIdentity });
+            return [];
+          }
+          return answers;
+        },
+        more: (id, candidate, scope, cursor) => runtime.current.rpc.call("continueChatPath", { ...request(id), candidate, scope, ...(cursor ? { cursor } : {}) }),
+        confirm: (id, target) => runtime.current.rpc.call("confirmChatTarget", { ...request(id), target }),
+        release: (id) => { void runtime.current.rpc.call("releaseChatPaths", request(id)).catch(() => undefined); },
       },
-      async (anchors) => {
-        const { fixes } = await runtime.current.rpc.call("resolveFileAnchors", {
-          threadId,
-          anchors,
+      (file) => {
+        const navigation = runtime.current.navigate;
+        const opened = openFileTarget(navigation, {
+          target: { kind: "host", hostId: file.hostId, path: `${file.rootPath.replace(/\/$/u, "")}/${file.relativePath}` },
+          location: file.location,
         });
-        return fixes;
+        if (!opened) toast.error(previewFailureMessage(navigation, threadId));
       },
-      (fix) => {
-        // The file is named from another project as often as from this one, so
-        // it is addressed by host and absolute path rather than by workspace.
-        const opened = openFileTarget(runtime.current.navigate, {
-          target: { kind: "host", hostId: fix.hostId, path: fix.absolutePath },
-          location: null,
-        }, (message) => {
-          void runtime.current.rpc.call("clientLog", { message }).catch(console.error);
-        });
-        if (!opened) toast.error(previewFailureMessage(runtime.current.navigate, threadId));
-      },
-      (message) => {
-        void runtime.current.rpc.call("clientLog", { message }).catch(() => undefined);
+      (status) => {
+        if (status === "busy") toast.info("Сейчас идёт другой поиск. Нажмите ещё раз чуть позже.");
+        else toast.error(status === "expired" ? "Цель устарела. Выберите файл заново." : "Файл недоступен.");
       },
       chatScopeFromHeader(marker),
+      threadId,
     );
     return () => {
       bridge.current = null;
       controller.abort();
     };
-  }, [threadId]);
+  }, [threadId, context, settingsKey]);
 
   return <span ref={mountPoint} hidden data-file-tree-chat-bridge={threadId} />;
 }

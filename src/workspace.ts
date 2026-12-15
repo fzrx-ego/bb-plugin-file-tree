@@ -14,14 +14,18 @@ export async function workspaceForThread(
   bb: BbPluginApi,
   threadId: string,
   treeRoot?: string,
+  signal?: AbortSignal,
 ): Promise<WorkspaceResult> {
-  const thread = await bb.sdk.threads.get({ threadId });
+  const thread = await bb.sdk.threads.get(signal ? { threadId, signal } : { threadId });
+  signal?.throwIfAborted();
   if (thread.environmentId === null) {
     return { ok: false, reason: "no_environment" };
   }
   const environment = await bb.sdk.environments.get({
     environmentId: thread.environmentId,
+    ...(signal ? { signal } : {}),
   });
+  signal?.throwIfAborted();
   if (environment.path === null || environment.path === "") {
     return { ok: false, reason: "no_checkout" };
   }

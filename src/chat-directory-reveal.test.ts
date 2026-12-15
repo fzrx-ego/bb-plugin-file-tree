@@ -5,10 +5,10 @@ import path from "node:path";
 import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { statHostPath } from "./host-listing";
-import { resolveFileAnchors, resolveInWorkspace, resolvePaths } from "./reveal";
+import { resolveInWorkspace } from "./reveal";
 import { registerRoot, resolveRoot } from "./roots";
 
-test("screenshot folder shorthands and shared storage links validate and reveal the same target", async () => {
+test("explicit tree reveal resolves folder shorthands and shared storage links", async () => {
   const base = await mkdtemp(path.join(os.tmpdir(), "file-tree-chat-dirs-"));
   const workspace = path.join(base, "Agent-Harness");
   const project = path.join(base, "Aurency Project");
@@ -41,11 +41,9 @@ test("screenshot folder shorthands and shared storage links validate and reveal 
       assert.equal(hostId, "host-local");
       return statHostPath(root, relative);
     };
-    const paths = ["AI-Adoption/External-Talks", "AI-Adoption", file];
-    assert.deepEqual((await resolvePaths(bb, { threadId: "thread-current", paths }, roots, probe)).known, paths);
     for (const [raw, target, directory] of [
-      [paths[0]!, talks, true],
-      [paths[1]!, path.dirname(talks), true],
+      ["AI-Adoption/External-Talks", talks, true],
+      ["AI-Adoption", path.dirname(talks), true],
       [file, file, false],
     ] as const) {
       const reveal = await resolveInWorkspace(bb, { threadId: "thread-current", path: raw }, roots, probe);
@@ -55,12 +53,6 @@ test("screenshot folder shorthands and shared storage links validate and reveal 
         assert.equal(reveal.isDirectory, directory);
       }
     }
-    const absent = ["ordinary", "missing/folder", `${storage}/missing.md`, `${base}-other/report.md`];
-    assert.deepEqual((await resolvePaths(bb, { threadId: "thread-current", paths: absent }, roots, probe)).known, []);
-    const fixed = await resolveFileAnchors(bb, { threadId: "thread-current", anchors: [
-      { text: "Папка материалов", href: talks }, { text: "Черновик", href: file },
-    ] }, roots, probe);
-    assert.deepEqual(fixed.fixes, [{ text: "Папка материалов", href: talks, absolutePath: talks, hostId: "host-local", isDirectory: true }]);
   } finally {
     await rm(base, { recursive: true, force: true });
   }
@@ -78,6 +70,6 @@ test("searching a large storage folder keeps the pinned tree root valid", async 
     },
     log: { warn: () => {} },
   } as unknown as BbPluginApi;
-  await resolvePaths(bb, { threadId: "thread-large", paths: ["missing"] }, async () => ["/storage"], async () => null);
+  await resolveInWorkspace(bb, { threadId: "thread-large", path: "missing" }, async () => ["/storage"], async () => null);
   assert.deepEqual(resolveRoot(pinned), { hostId: "host-large", rootPath: "/pinned-tree" });
 });

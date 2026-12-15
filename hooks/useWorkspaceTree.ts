@@ -2,8 +2,8 @@ import { parseFolderColors } from "@/lib/folder-colors";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRpc, useSettings } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import { currentRevealGeneration, supersedeReveal, subscribeReveal } from "@/lib/reveal-bus";
-import { includeRevealedChild, type VisibleReveal } from "@/lib/visible-reveal";
+import { type RevealRequest, currentRevealGeneration, supersedeReveal, subscribeReveal } from "@/lib/reveal-bus";
+import { chatRevealParents, includeRevealedChild, type VisibleReveal } from "@/lib/visible-reveal";
 import { useLiveDirectories } from "./useLiveDirectories";
 import { visibleDirectories } from "@/lib/visible-directories";
 import type { rpcContract, TreeEntry, Workspace } from "../contract";
@@ -26,7 +26,7 @@ export interface Revealed {
 
 type DirState =
   | { status: "loading" }
-  | { status: "ready"; entries: TreeEntry[] }
+  | { status: "ready"; entries: TreeEntry[]; preview?: boolean }
   | { status: "error"; message: string };
 
 /** Tree state belongs to the pinned navigator root, not the current route. */
@@ -77,21 +77,41 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     target: VisibleReveal; epoch: number; dirty: boolean; promise: Promise<void>;
   } | null>(null);
   useEffect(() => () => { stateEpoch.current += 1; }, []);
+  const [folderPreview, setFolderPreview] = useState<{ target: VisibleReveal; entries: TreeEntry[] } | null>(null);
+  const activePreview = useRef(false);
+  useEffect(() => {
+    if (!enabled || !visibleReveal?.fromChat || !visibleReveal.isDirectory ||
+        visibleReveal.rootId !== activeRootId || activePreview.current || folderPreview?.target === visibleReveal) return;
+    const target = visibleReveal;
+    activePreview.current = true;
+    void rpc.call("listChatFolderPreview", {
+      rootId: target.rootId, relativePath: target.relativePath, showSkipped,
+    }).then(({ entries }) => ({ target, entries }), () => ({ target, entries: [] })).then((page) => {
+      activePreview.current = false;
+      setFolderPreview(page);
+    });
+  }, [activeRootId, enabled, folderPreview, rpc, showSkipped, visibleReveal]);
+
   const visibleDirs = useMemo(() => {
     if (visibleReveal === null || visibleReveal.rootId !== activeRootId) return dirs;
-    const next: Record<string, DirState> = {};
-    for (const [parentPath, state] of Object.entries(dirs)) {
-      next[parentPath] = state.status === "ready"
-        ? { ...state, entries: includeRevealedChild(state.entries, parentPath, visibleReveal) }
-        : state;
+    const next: Record<string, DirState> = { ...dirs };
+    for (const parent of chatRevealParents(visibleReveal)) {
+      next[parent] ??= { status: "ready", entries: folderPreview?.target === visibleReveal && parent === visibleReveal.relativePath ? folderPreview.entries : [], preview: true };
+    }
+    for (const [parentPath, state] of Object.entries(next)) {
+      if (state.status === "ready") next[parentPath] = {
+        ...state, entries: includeRevealedChild(state.entries, parentPath, visibleReveal),
+      };
     }
     return next;
-  }, [activeRootId, dirs, visibleReveal]);
+  }, [activeRootId, dirs, folderPreview, visibleReveal]);
 
   const loadDir = useCallback(
     (workspace: Workspace, relativePath: string, background = false): Promise<void> => {
       const scope = `${workspace.rootId}\n${showSkipped}`;
       if (stateKeyRef.current !== scope) return Promise.resolve();
+    if (background && revealRef.current?.rootId === workspace.rootId &&
+        chatRevealParents(revealRef.current).includes(relativePath) && dirsRef.current[relativePath]?.status !== "ready") return Promise.resolve();
       const epoch = stateEpoch.current;
       const loadKey = `${scope}\n${relativePath}`;
       const pending = inFlight.current.get(loadKey);
@@ -139,17 +159,19 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
 
   useEffect(() => {
     if (active === null) return;
+    const chatParents = visibleReveal?.rootId === active.rootId ? chatRevealParents(visibleReveal) : [];
     for (const path of visibleDirectories(expanded)) {
+      if (chatParents.includes(path)) continue;
       const current = dirsRef.current[path];
       if (current?.status === "ready" || current?.status === "loading") continue;
       void loadDir(active, path);
     }
-  }, [activeRootId, expanded, loadDir, showSkipped]);
+  }, [activeRootId, expanded, loadDir, showSkipped, visibleReveal]);
 
   const reveal = useCallback(
     async (
       rawPath: string,
-      options?: { threadId?: string; generation?: number },
+      options?: { threadId?: string; generation?: number; resolved?: RevealRequest["resolved"] },
     ): Promise<Revealed | null> => {
       const current = activeRef.current;
       if (current === null) return null;
@@ -160,9 +182,9 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
         startingKey === revealContext.current.pinnedKey && current.rootId === activeRef.current?.rootId;
       let resolved;
       try {
-        resolved = options?.threadId === undefined
+        resolved = options?.resolved ?? (options?.threadId === undefined
           ? await rpc.call("resolveInRoot", { rootId: current.rootId, path: rawPath })
-          : await rpc.call("resolveInWorkspace", { threadId: options.threadId, path: rawPath });
+          : await rpc.call("resolveInWorkspace", { threadId: options.threadId, path: rawPath }));
       } catch (cause) {
         if (!isCurrent()) return null;
         toast.error(cause instanceof Error ? cause.message : String(cause));
@@ -202,11 +224,12 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
         rootId: landedIn.rootId,
         relativePath: resolved.relativePath,
         isDirectory: resolved.isDirectory,
+        fromChat: options?.resolved !== undefined,
       });
       const chain = ancestorChain(resolved.relativePath);
       const toExpand = resolved.isDirectory ? chain : chain.slice(0, -1);
       setExpanded((prev) =>
-        landedIn.rootId === current.rootId ? new Set([...prev, ...toExpand]) : new Set(toExpand),
+        !options?.resolved && landedIn.rootId === current.rootId ? new Set([...prev, ...toExpand]) : new Set(toExpand),
       );
       setSelected(resolved.relativePath);
       return { workspace: landedIn, relativePath: resolved.relativePath, isDirectory: resolved.isDirectory };
@@ -218,8 +241,8 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     // A mounted panel may still be loading its root, or be hidden. Keep the
     // click queued until the tree can actually accept it.
     if (!enabled || activeRootId === "") return;
-    return subscribeReveal(({ path, threadId }, delivery) => {
-      void reveal(path, { threadId, generation: delivery.generation }).then(delivery.acknowledge);
+    return subscribeReveal(({ path, threadId, resolved }, delivery) => {
+      void reveal(path, { threadId, generation: delivery.generation, resolved }).then(delivery.acknowledge);
     });
   }, [activeRootId, enabled, reveal]);
 
@@ -322,6 +345,11 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     setSelected(path);
   }, []);
 
+  const showFolderContents = useCallback((path: string) => {
+    const workspace = activeRef.current;
+    if (workspace) void loadDir(workspace, path);
+  }, [loadDir]);
+
   return {
     folderColors,
     settingsLoading,
@@ -334,6 +362,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     setSelected: selectPath,
     reveal,
     toggleDir,
+    showFolderContents,
     showCreated,
     forgetPath,
     reload,

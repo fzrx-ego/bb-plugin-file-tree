@@ -4,6 +4,7 @@ export interface VisibleReveal {
   rootId: string;
   relativePath: string;
   isDirectory: boolean;
+  fromChat?: boolean;
 }
 
 /**
@@ -32,4 +33,13 @@ export function includeRevealedChild(
     if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
     return left.name.localeCompare(right.name, undefined, { sensitivity: "base" });
   });
+}
+
+
+/** A confirmed target supplies its own branch; no sibling scan is needed. */
+export function chatRevealParents(target: VisibleReveal): string[] {
+  if (!target.fromChat) return [];
+  const parts = target.relativePath.split("/").filter(Boolean);
+  if (!target.isDirectory) parts.pop();
+  return ["", ...parts.map((_, n) => parts.slice(0, n + 1).join("/"))];
 }

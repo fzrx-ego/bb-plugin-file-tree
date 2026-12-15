@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { resolveInWorkspace, resolvePaths, type PathProbe } from "./reveal";
+import { resolveInWorkspace, type PathProbe } from "./reveal";
 
 test("chat reveal resolves on the source host when two hosts use the same root path", async () => {
   const rootPath = "/shared/project";
@@ -39,12 +39,6 @@ test("chat reveal resolves on the source host when two hosts use the same root p
     assert.equal(revealed.root?.hostId, "host-b");
     assert.equal(revealed.relativePath, ".claude/handoffs/target.md");
   }
-
-  const known = await resolvePaths(bb, {
-    threadId: "thread-a",
-    paths: ["throws.md", ".claude/handoffs/target.md", "Docs/missing.md", "Docs/foo.md"],
-  }, searchRoots, probe);
-  assert.deepEqual(known.known, ["throws.md", ".claude/handoffs/target.md"]);
 
   const recovered = await resolveInWorkspace(bb, { threadId: "thread-a", path: "throws.md" }, searchRoots, probe);
   assert.equal(recovered.ok, true);

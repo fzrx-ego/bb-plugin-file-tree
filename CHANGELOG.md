@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.21 · 2026-12-15
+
+- Bound background chat path searches with reusable directory snapshots, host-side pages, cancellation, and per-thread budgets.
+- Continue partial searches in a selected folder and choose between ambiguous matches while preserving the original host and line range.
+- Keep exact paths, nested extensionless names, configured search roots, and cache invalidation correct across filesystem and environment changes.
+- Reveal a verified chat target without reading every ancestor directory; load the full folder listing on request.
+
 ## 0.19.20 · 2026-12-11
 
 - Keep chat reveal clicks queued until the tree is ready, and let the latest selection own the tree and preview.

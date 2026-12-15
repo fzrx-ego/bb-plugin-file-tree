@@ -3,15 +3,13 @@ import path from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { SKIP_DIR_NAMES } from "../contract";
 import type {
-  AnchorFix,
   RevealResult,
   RevealRoot,
   SearchHit,
   Workspace,
 } from "../contract";
 import { findByName, searchByQuery } from "./name-index";
-import { mapLimit } from "./pool";
-import { resolveUnderRoot, toRelativePath } from "./paths";
+import { toRelativePath } from "./paths";
 import { registerRoot, resolveRoot } from "./roots";
 import { workspaceForThread } from "./workspace";
 
@@ -423,137 +421,6 @@ export async function searchFilesInRoot(
       absolutePath: hit.absolutePath,
       rootName: hit.root.rootName,
     })),
-  };
-}
-
-/** The subset of `paths` that resolves to something in the workspace. */
-export async function resolvePaths(
-  bb: BbPluginApi,
-  input: { threadId: string; paths: readonly string[] },
-  getSearchRoots: SearchRootsGetter,
-  probe: PathProbe,
-): Promise<{ known: string[] }> {
-  probe = resilientProbe(bb, probe);
-  const result = await workspaceForThread(bb, input.threadId);
-  const resolveStorage = makeThreadStorageResolver(bb, input.threadId, probe);
-
-  // Whatever the icon promises, the click must deliver — so this asks exactly
-  // the same question the click will, including the other projects.
-  // A message can name dozens of paths; running every lookup at once is a
-  // stat storm. A few at a time still answers the whole batch.
-  const settled = await mapLimit(input.paths, 4, async (raw) => {
-    try {
-      const here = result.ok ? await resolveOne(bb, result.workspace, raw, probe) : null;
-      if (here !== null && !here.ancestor) return raw;
-      if (await resolveStorage(raw) !== null) return raw;
-      if (!result.ok) return null;
-      const elsewhere = await findOutsideWorkspace(
-        bb,
-        result.workspace.rootPath,
-        result.workspace.hostId,
-        raw,
-        getSearchRoots,
-        probe,
-      );
-      return elsewhere !== null && !elsewhere.ancestor ? raw : null;
-    } catch (cause) {
-      bb.log.warn(`Could not verify a chat path: ${cause instanceof Error ? cause.message : String(cause)}`);
-      return null;
-    }
-  });
-  return { known: settled.filter((value): value is string => value !== null) };
-}
-
-function absoluteUnder(rootPath: string, relativePath: string): string | null {
-  try {
-    return resolveUnderRoot(rootPath, relativePath);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Repair chat links that bb aimed at nothing.
- *
- * bb turns a path written in a message into a link relative to the thread's
- * workspace root, without asking whether anything is there. A thread running
- * in an empty personal workspace therefore links `AGENTS-base.md` to
- * `<workspace>/AGENTS-base.md`, and clicking it opens a preview of a file that
- * has never existed.
- *
- * A link whose target is really on disk is left alone — bb is right about it,
- * and taking the click over would only risk breaking a working one. Only the
- * dead ones are answered, with the file the same text names, found by the same
- * search a reveal uses.
- */
-export async function resolveFileAnchors(
-  bb: BbPluginApi,
-  input: {
-    threadId: string;
-    anchors: readonly { text: string; href: string }[];
-  },
-  getSearchRoots: SearchRootsGetter,
-  probe: PathProbe,
-): Promise<{ fixes: AnchorFix[] }> {
-  probe = resilientProbe(bb, probe);
-  const result = await workspaceForThread(bb, input.threadId);
-  if (!result.ok) return { fixes: [] };
-  const workspace = result.workspace;
-
-  const checks = await mapLimit(input.anchors, 4, async (anchor): Promise<AnchorFix | null> => {
-    const existing = await bb.sdk.hosts.pathsExist({
-      hostId: workspace.hostId,
-      paths: [anchor.href],
-    });
-    if (existing.existence[anchor.href] === true) {
-      // Folder links have no document preview. Their click should reveal the
-      // exact directory, including descriptive links with an absolute href.
-      const target = await resolveInWorkspace(bb, { threadId: input.threadId, path: anchor.href }, getSearchRoots, probe);
-      if (!target.ok || !target.isDirectory) return null;
-      const absolutePath = absoluteUnder(target.root?.rootPath ?? workspace.rootPath, target.relativePath);
-      return absolutePath === null ? null : {
-        ...anchor, absolutePath, hostId: target.root?.hostId ?? workspace.hostId, isDirectory: true,
-      };
-    }
-
-    const here = await resolveOne(bb, workspace, anchor.text, probe);
-    if (here !== null) {
-      const absolutePath = absoluteUnder(workspace.rootPath, here.relativePath);
-      if (absolutePath === null || absolutePath === anchor.href) return null;
-      return {
-        text: anchor.text,
-        href: anchor.href,
-        absolutePath,
-        hostId: workspace.hostId,
-        isDirectory: here.isDirectory,
-      };
-    }
-
-    const elsewhere = await findOutsideWorkspace(
-      bb,
-      workspace.rootPath,
-      workspace.hostId,
-      anchor.text,
-      getSearchRoots,
-      probe,
-    );
-    if (elsewhere === null) return null;
-    const absolutePath = absoluteUnder(
-      elsewhere.root.rootPath,
-      elsewhere.relativePath,
-    );
-    if (absolutePath === null) return null;
-    return {
-      text: anchor.text,
-      href: anchor.href,
-      absolutePath,
-      hostId: elsewhere.root.hostId,
-      isDirectory: elsewhere.isDirectory,
-    };
-  });
-  const settled = checks;
-  return {
-    fixes: settled.filter((fix): fix is AnchorFix => fix !== null),
   };
 }
 

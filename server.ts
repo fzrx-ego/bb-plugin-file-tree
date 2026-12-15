@@ -1,3 +1,6 @@
+import { shouldSkip, sortEntries } from "./src/ignore";
+import { chatContract } from "./chat-search-contract";
+import { createChatSearch } from "./src/chat-search";
 import { z } from "zod";
 import { parseFolderColors } from "./lib/folder-colors";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -13,9 +16,7 @@ import { resolveRoot } from "./src/roots";
 import {
   makeSearchRootsGetter,
   resolveInRoot,
-  resolveFileAnchors,
   resolveInWorkspace,
-  resolvePaths,
   searchFiles,
   searchFilesInRoot,
 } from "./src/reveal";
@@ -26,12 +27,6 @@ export { rpcContract } from "./contract";
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.log.info("loaded");
   const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
-  const offWatch = host.experimental_onSignal("directoriesChanged", ({ hostId, payload }) => {
-    if (resolveRoot(payload.rootId)?.hostId !== hostId) return;
-    invalidateListings(payload.rootId);
-    bb.realtime.publish("directoriesChanged", payload);
-  });
-  bb.onDispose(offWatch);
   const probe: PathProbe = (hostId, rootPath, relativePath) =>
     host.call("statPath", { rootPath, relativePath }, { hostId });
   const onThisComputer = async (rootId: string): Promise<boolean> => {
@@ -83,6 +78,39 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       default: "~/Documents",
     },
   });
+
+  const chat = createChatSearch(bb, async () => (await settings.get()).searchRoots,
+    (hostId, input, signal) => host.call("inspectChatPath", input, { hostId, signal }),
+    (threadId, context) => bb.realtime.publish("chatPathContextChanged", { threadId, context }));
+  const offWatch = host.experimental_onSignal("directoriesChanged", ({ hostId, payload }) => {
+    const root = resolveRoot(payload.rootId);
+    if (!root || root.hostId !== hostId) return;
+    chat.changed(root, payload.changedPaths ?? payload.relativePaths, payload.changedPaths !== undefined);
+    invalidateListings(payload.rootId);
+    bb.realtime.publish("directoriesChanged", payload);
+    bb.realtime.publish("chatPathsChanged", { ...root, relativePaths: payload.changedPaths ?? payload.relativePaths, exact: payload.changedPaths !== undefined });
+  });
+  bb.onDispose(offWatch);
+  settings.onChange((next, previous) => {
+    if (next.searchRoots === previous.searchRoots && next.treeRoot === previous.treeRoot && next.showSkipped === previous.showSkipped) return;
+    chat.settingsChanged();
+    bb.realtime.publish("chatPathSettingsChanged", {});
+  });
+  bb.onDispose(() => chat.settingsChanged());
+  bb.rpc.register(chatContract, {
+    chatPathContext: ({ threadId }) => chat.context(threadId),
+    checkChatPaths: chat.check,
+    continueChatPath: chat.continue,
+    confirmChatTarget: chat.confirm,
+    releaseChatPaths: chat.release,
+  });
+  function edited(rootId: string, relativePath: string) {
+    invalidateListings(rootId);
+    const root = resolveRoot(rootId);
+    if (!root) return;
+    chat.changed(root, [relativePath]);
+    bb.realtime.publish("chatPathsChanged", { ...root, relativePaths: [relativePath], exact: true });
+  }
 
   const getSearchRoots = makeSearchRootsGetter(async () => {
     const values = await settings.get();
@@ -150,13 +178,6 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       bb.log.info(`client: ${message}`);
       return { ok: true };
     },
-    resolvePaths: async (input) => {
-      const result = await resolvePaths(bb, input, getSearchRoots, probe);
-      bb.log.info(
-        `resolvePaths: ${input.paths.length} candidates -> ${result.known.length} known`,
-      );
-      return result;
-    },
     searchFiles: async (input) => {
       const result = await searchFiles(bb, input, getSearchRoots);
       bb.log.info(
@@ -164,12 +185,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       );
       return result;
     },
-    resolveFileAnchors: async (input) => {
-      const result = await resolveFileAnchors(bb, input, getSearchRoots, probe);
-      for (const fix of result.fixes) {
-        bb.log.info(`anchor fix ${JSON.stringify(fix.text)}: ${fix.href} -> ${fix.absolutePath}`);
-      }
-      return result;
+    listChatFolderPreview: async ({ rootId, relativePath, showSkipped }) => {
+      const root = resolveRoot(rootId);
+      if (!root) return { entries: [] };
+      const page = await host.call("inspectChatPath", {
+        kind: "directory", rootPath: root.rootPath, relativePath, oneShot: true,
+      }, { hostId: root.hostId, timeoutMs: 650 });
+      if (page.kind !== "directory") return { entries: [] };
+      const entries = page.entries.flatMap(({ name, kind }) => kind === "other" || (!showSkipped && name.startsWith("."))
+        ? [] : [{ name, kind, relativePath: relativePath ? `${relativePath}/${name}` : name }]);
+      return { entries: sortEntries(entries.filter((entry) => !shouldSkip(entry, showSkipped))) };
     },
     listDir: (input) => listDir(input, ({ hostId, ...request }) =>
       host.call("listDirectory", request, { hostId })),
@@ -187,12 +212,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     },
     createBlankMarkdown: async (input) => {
       const result = await createBlankMarkdown(bb, input);
-      if (result.ok) invalidateListings(input.rootId);
+      if (result.ok) edited(input.rootId, result.relativePath);
       return result;
     },
     deleteFile: async (input) => {
       const result = await deleteFile(bb, input);
-      if (result.ok) invalidateListings(input.rootId);
+      if (result.ok) edited(input.rootId, input.relativePath);
       return result;
     },
   });

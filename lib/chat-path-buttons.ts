@@ -1,24 +1,9 @@
-/**
- * A "reveal in the tree" button on every path in a message that actually
- * exists in this thread's workspace.
- *
- * Two things are deliberate here.
- *
- * The button is appended *inside* the code element it belongs to. An earlier
- * version inserted it as a sibling; React re-renders the message subtree and
- * does not own that button, so old ones were left stranded next to unrelated
- * text while still carrying their original path. A child is removed together
- * with its element, so a stale button cannot drift onto another path.
- *
- * Which strings get a button is decided by the filesystem, not by a pattern.
- * `packs/gws` and `and/or` are lexically identical, so guessing either misses
- * real paths or decorates prose. The candidates go to the server and only the
- * ones that resolve come back.
- */
 import { requestReveal } from "./reveal-bus";
 import { writeStoredOpen } from "./rail-state";
-import { createTimedCache, PATH_CACHE_TTL_MS } from "./timed-cache";
-import type { AnchorFix } from "../contract";
+import {
+  CHAT_BATCH, CHAT_CANDIDATE_LIMIT, CHAT_TTL, splitLocation, type ChatConfirmation, type ChatAnswer, type ChatCandidate, type ChatTarget,
+} from "../chat-search-contract";
+import { showChatSearch } from "./chat-search-dialog";
 
 const BUTTON_ATTR = "data-file-tree-reveal";
 const PATH_ATTR = "fileTreeRevealPath";
@@ -32,22 +17,6 @@ const FIXED_ATTR = "data-file-tree-fixed";
 // Keep the scanner scoped to that subtree: sidebar/footer controls can contain
 // ordinary text or a `file:` link as well, but must never receive a reveal button.
 const CHAT_MESSAGE_SELECTOR = ".group\\/message";
-
-/** Nodes of `selector` that sit inside a rendered message, not the whole document. */
-function chatQuery<T extends Element>(selector: string, scope: Document | Element): T[] {
-  const found: T[] = [];
-  const messages = scope.querySelectorAll(CHAT_MESSAGE_SELECTOR);
-  for (let i = 0; i < messages.length; i += 1) {
-    const message = messages[i];
-    if (message === undefined) continue;
-    const nodes = message.querySelectorAll(selector);
-    for (let j = 0; j < nodes.length; j += 1) {
-      const node = nodes[j];
-      if (node !== undefined) found.push(node as T);
-    }
-  }
-  return found;
-}
 
 /** The closest pane containing this header's transcript owns its buttons. */
 export function chatScopeFromHeader(marker: Element): Document | Element {
@@ -93,8 +62,8 @@ function textOf(code: Element): string {
 function candidateOf(code: Element): string | null {
   const text = textOf(code);
   if (text.length < 3 || text.length > 512) return null;
-  if (text.includes("/")) return CANDIDATE_RE.test(text) ? text : null;
-  return BARE_NAME_RE.test(text) ? text : null;
+  const file = splitLocation(text).file;
+  return (file.includes("/") ? CANDIDATE_RE : BARE_NAME_RE).test(file) ? text : null;
 }
 
 function makeButton(path: string): HTMLButtonElement {
@@ -123,36 +92,6 @@ function makeButton(path: string): HTMLButtonElement {
   return button;
 }
 
-export type PathValidator = (paths: string[]) => Promise<Set<string>>;
-export type AnchorResolver = (
-  anchors: { text: string; href: string }[],
-) => Promise<AnchorFix[]>;
-export type FixedOpener = (fix: AnchorFix) => void;
-export type Reporter = (message: string) => void;
-
-/**
- * Path the reveal button names.
- *
- * A native preview glyph means BB already chose an href. When that href is a
- * file that is not on disk, `resolveFileAnchors` has the file the link text
- * names. The button uses that file: the dead href never validates, so the
- * glyph alone leaves the link with no tree icon.
- *
- * `fixAbsolutePath` is `undefined` until that lookup returns, and `null` when
- * BB's href stands or nothing matched the text.
- */
-export function chatRevealPath(args: {
-  hrefPath: string | null;
-  textPath: string | null;
-  fixAbsolutePath: string | null | undefined;
-}): string | null {
-  if (args.fixAbsolutePath !== undefined && args.fixAbsolutePath !== null && args.fixAbsolutePath !== "") {
-    return args.fixAbsolutePath;
-  }
-  if (args.hrefPath !== null) return args.hrefPath;
-  return args.textPath;
-}
-
 /** BB preview links expose their file target as an absolute or file: href. */
 export function filePathFromHref(href: string): string | null {
   if (!href.startsWith("file:") && !href.startsWith("/")) return null;
@@ -171,432 +110,344 @@ function anchorTargetPath(anchor: HTMLAnchorElement): string | null {
 }
 
 
-function anchorKey(text: string, href: string): string {
-  return `${text}\n${href}`;
+export interface ChatPathTransport {
+  check(requestId: string, candidates: ChatCandidate[]): Promise<ChatAnswer[]>;
+  more(requestId: string, candidate: ChatCandidate, scope: string, cursor?: string): Promise<ChatAnswer>;
+  confirm(requestId: string, target: ChatTarget): Promise<ChatConfirmation>;
+  release(requestId: string): void;
 }
+export interface ChatPathChange { rootPath: string; hostId: string; relativePaths: string[]; exact?: boolean }
+const keyOf = ({ text, href }: ChatCandidate) => JSON.stringify([text, href]);
+type Entry = { candidate: ChatCandidate; answer: ChatAnswer; expires: number };
+const panels = new Map<string, Map<string, Entry>>();
+const MAX_PANELS = 12;
+const BATCHES = 3;
 
-/**
- * Shared across mounts of the same thread. A header re-render aborts the
- * effect and would otherwise send every path in the chat to the server again.
- * Each entry expires on its own, so a file created later is asked again
- * without keeping a miss from the start of the session.
- */
-const verdictCache = createTimedCache<boolean>(PATH_CACHE_TTL_MS);
-const anchorCache = createTimedCache<AnchorFix | null>(PATH_CACHE_TTL_MS);
-/** One resolve at a time per thread, so a remount waits for the request it aborted. */
-const pathChain = new Map<string, Promise<void>>();
-const anchorChain = new Map<string, Promise<void>>();
-/** A filesystem change invalidates answers from checks already in flight. */
-const cacheVersions = new Map<string, number>();
-
-function after(chain: Map<string, Promise<void>>, scope: string, job: () => Promise<void>): Promise<void> {
-  const prev = chain.get(scope) ?? Promise.resolve();
-  const next = prev.then(job, job).then(
-    () => undefined,
-    () => undefined,
-  );
-  chain.set(scope, next);
-  return next;
-}
-
-/** Drop local entries whose shared stamp has expired, so a miss does not last the whole mount. */
-function expireLocal<T>(local: Map<string, T>, fresh: Map<string, T>): void {
-  for (const key of local.keys()) {
-    if (!fresh.has(key)) local.delete(key);
+function directCandidate(element: Element): ChatCandidate | null {
+  if (element instanceof HTMLAnchorElement) {
+    const href = anchorTargetPath(element);
+    const text = textOf(element);
+    if (href === null || text.length > 512 || href.length > 4096) return null;
+    // BB semantic targets use their own scheme. Let the host retain their
+    // workspace / thread-storage base, host and location.
+    let location = "";
+    try {
+      const hash = new URL(element.getAttribute("href")!, "file:///").hash;
+      if (/^#L[1-9]\d*(?:-L?[1-9]\d*)?$/u.test(hash)) location = hash;
+    } catch { /* an invalid URL was already rejected by anchorTargetPath */ }
+    return { text: text || href, href: href + location };
   }
+  if (element.closest("a")) return null;
+  const text = candidateOf(element);
+  return text === null ? null : { text };
+}
+
+function candidatesIn(scope: Document | Element, limit: number) {
+  const result: [Element, ChatCandidate][] = [];
+  const messages = scope.querySelectorAll(CHAT_MESSAGE_SELECTOR);
+  const maxVisited = limit * 12;
+  let visited = 0;
+  for (let n = messages.length - 1; n >= 0 && visited < maxVisited && result.length < limit; n--) {
+    const walker = document.createTreeWalker(messages[n]!, 1 /* NodeFilter.SHOW_ELEMENT */);
+    for (let element = walker.nextNode() as Element | null;
+      element && ++visited <= maxVisited && result.length < limit;
+      element = walker.nextNode() as Element | null) {
+      if (element.tagName !== "CODE" && element.tagName !== "A") continue;
+      const candidate = directCandidate(element);
+      if (candidate) result.push([element, candidate]);
+    }
+  }
+  return result;
+}
+
+function relevant(candidate: ChatCandidate, record: ChatAnswer | undefined, change: ChatPathChange): boolean {
+  const names = (value: string) => splitLocation(value).file.normalize("NFD").toLowerCase().split("/").filter(Boolean);
+  const candidateNames = [...names(candidate.text), ...names(candidate.href ?? "")];
+  const roots = [...(record?.scopes ?? []), ...(record?.targets ?? [])];
+  const applies = roots.some((root) => root.hostId === change.hostId &&
+    (root.rootPath === change.rootPath || root.rootPath.startsWith(change.rootPath + "/") ||
+      change.rootPath.startsWith(root.rootPath + "/")));
+  if (change.exact === false || change.relativePaths.length === 0 || change.relativePaths.includes("")) return applies || roots.length === 0;
+  for (const changed of change.relativePaths) {
+    const absolute = `${change.rootPath.replace(/\/$/u, "")}/${changed}`;
+    if (record?.targets.some((t) => {
+      const target = `${t.rootPath.replace(/\/$/u, "")}/${t.relativePath}`.replace(/\/$/u, "");
+      return t.hostId === change.hostId && (target === absolute || target.startsWith(absolute + "/"));
+    })) return true;
+    const filename = names(changed).at(-1);
+    if (filename && candidateNames.includes(filename) &&
+        (roots.length === 0 || applies || candidate.href?.startsWith(change.rootPath + "/"))) return true;
+  }
+  return false;
 }
 
 export function mountChatPathButtons(
   signal: AbortSignal,
-  threadId: string,
-  validate: PathValidator,
-  resolveAnchors: AnchorResolver,
-  openFixed: FixedOpener,
-  report: Reporter = () => undefined,
+  context: string,
+  transport: ChatPathTransport,
+  open: (target: ChatTarget) => void,
+  failed: (status: Exclude<ChatConfirmation, "found">) => void,
   scope: Document | Element = document,
-): { refresh: () => void } {
-  /** path → exists in the workspace. Absent means "not asked yet". */
-  const ownedButtons = new Set<Element>();
-  const known = verdictCache.recall(threadId);
-  const pending = new Set<string>();
-  let flushTimer: number | null = null;
-  let sweepQueued = false;
+  threadId = context,
+) {
+  let cache = panels.get(context);
+  if (!cache) {
+    if (panels.size >= MAX_PANELS) panels.delete(panels.keys().next().value!);
+    panels.set(context, cache = new Map());
+  }
+  const stored = cache;
+  const displayed = new Map<Element, { button: HTMLButtonElement; key: string; repair: boolean }>();
+  const local = new Map<string, Entry>();
+  const requested = new Map<string, ChatCandidate>();
+  const active = new Set<string>();
+  let batches = 0;
+  let windowEnd = 0;
+  let busyRetries = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let checking = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let navigation = 0;
+  let dialog: { candidate: ChatCandidate; close: () => void } | undefined;
+  let confirming: { candidate: ChatCandidate; controller: AbortController } | undefined;
 
-  const ensureButton = (code: Element, path: string): void => {
-    const existing = code.querySelector(`button[${BUTTON_ATTR}]`);
-    if (existing !== null) {
-      if ((existing as HTMLElement).dataset[PATH_ATTR] === path) return;
-      existing.remove();
+  async function call<T>(send: (requestId: string) => Promise<T>, lifetime?: AbortSignal): Promise<T | undefined> {
+    if (signal.aborted || lifetime?.aborted) return undefined;
+    const request = crypto.randomUUID();
+    const cancel = () => { if (active.delete(request)) transport.release(request); };
+    active.add(request);
+    lifetime?.addEventListener("abort", cancel, { once: true });
+    try {
+      const result = await send(request);
+      return !signal.aborted && !lifetime?.aborted ? result : undefined;
+    } finally {
+      lifetime?.removeEventListener("abort", cancel);
+      active.delete(request);
     }
-    const button = makeButton(path);
-    ownedButtons.add(button);
-    code.appendChild(button);
-  };
-
-  /**
-   * key → the file bb's link should have pointed at, or null when bb's own
-   * link is fine (or nothing better exists) and the click stays bb's.
-   */
-  const ownedFixes = new Set<HTMLAnchorElement>();
-  const anchorFixes = anchorCache.recall(threadId);
-  const pendingAnchors = new Map<string, { text: string; href: string }>();
-  let anchorTimer: number | null = null;
-
-  const applyFix = (anchor: HTMLAnchorElement, fix: AnchorFix): void => {
-    ownedFixes.add(anchor);
-    anchor.setAttribute(FIXED_ATTR, "");
-    anchor.dataset.fileTreeFixedPath = fix.absolutePath;
-    anchor.dataset.fileTreeFixedHost = fix.hostId;
-    anchor.dataset.fileTreeFixedDir = fix.isDirectory ? "1" : "";
-    anchor.title = fix.absolutePath;
-  };
-
-  const clearFix = (anchor: HTMLAnchorElement): void => {
-    if (!anchor.hasAttribute(FIXED_ATTR)) return;
-    anchor.removeAttribute(FIXED_ATTR);
-    delete anchor.dataset.fileTreeFixedPath;
-    delete anchor.dataset.fileTreeFixedHost;
-    delete anchor.dataset.fileTreeFixedDir;
-  };
-
-  const sweepAnchors = (): void => {
-    expireLocal(anchorFixes, anchorCache.recall(threadId));
-    for (const anchor of chatQuery<HTMLAnchorElement>('a[href]', scope)) {
-      const href = anchorTargetPath(anchor);
-      const text = textOf(anchor);
-      if (href === null || text === "") {
-        clearFix(anchor);
-        continue;
-      }
-      const key = anchorKey(text, href);
-      const fix = anchorFixes.get(key);
-      if (fix === undefined) {
-        clearFix(anchor);
-        pendingAnchors.set(key, { text, href });
-        continue;
-      }
-      if (fix === null) clearFix(anchor);
-      else applyFix(anchor, fix);
-    }
-    if (pendingAnchors.size > 0) scheduleAnchorFlush();
-  };
-
-  const scheduleAnchorFlush = (): void => {
-    if (anchorTimer !== null) return;
-    anchorTimer = window.setTimeout(() => {
-      anchorTimer = null;
-      void flushAnchors();
-    }, 400);
-  };
-
-  const flushAnchors = (): void => {
-    const batch = Array.from(pendingAnchors.entries()).slice(0, 100);
-    if (batch.length === 0) return;
-    for (const [key] of batch) pendingAnchors.delete(key);
-    void after(anchorChain, threadId, async () => {
-      const fresh = anchorCache.recall(threadId);
-      for (const [key, fix] of fresh) anchorFixes.set(key, fix);
-      const still = batch.filter(([key]) => !anchorFixes.has(key));
-      if (still.length === 0) {
-        if (!signal.aborted) queueSweep();
-        return;
-      }
-      const version = cacheVersions.get(threadId);
-      let fixes: AnchorFix[];
-      try {
-        fixes = await resolveAnchors(still.map(([, anchor]) => anchor));
-      } catch (cause) {
-        // Leave them unasked rather than caching a transport failure as "fine".
-        report(`anchor check failed: ${cause instanceof Error ? cause.message : String(cause)}`);
-        if (!signal.aborted && pendingAnchors.size > 0) scheduleAnchorFlush();
-        return;
-      }
-      if (version !== cacheVersions.get(threadId)) {
-        if (!signal.aborted) queueSweep();
-        return;
-      }
-      for (const [key] of still) anchorCache.remember(threadId, key, null);
-      for (const fix of fixes) anchorCache.remember(threadId, anchorKey(fix.text, fix.href), fix);
-      if (signal.aborted) return;
-      for (const [key] of still) anchorFixes.set(key, null);
-      for (const fix of fixes) anchorFixes.set(anchorKey(fix.text, fix.href), fix);
-      if (fixes.length > 0) {
-        report(`anchor fixes ${fixes.length}/${batch.length}`);
-      }
-      queueSweep();
-    });
-  };
-
-  let lastReport = "";
-  let sweepTimer: number | null = null;
-  /** A mutation arrived while a sweep was already running or waiting. */
-  let sweepAgain = false;
-  const sweep = (): void => {
-    sweepTimer = null;
-    if (signal.aborted) {
-      sweepQueued = false;
-      sweepAgain = false;
-      return;
-    }
-    expireLocal(known, verdictCache.recall(threadId));
-    let codes = 0;
-    let candidates = 0;
-    let wanted = 0;
-    // Links too, not just code spans: bb renders file mentions as anchors and
-    // gives them its own "open" glyph, which is a different action from
-    // revealing the file in the tree.
-    sweepAnchors();
-    for (const code of chatQuery<Element>("code, a", scope)) {
-      // A `<code>` inside an `<a>` matches twice; let the inner one win so the
-      // path gets one button, not two.
-      const previewPath = code instanceof HTMLAnchorElement
-        ? anchorTargetPath(code)
-        : null;
-      if (previewPath === null && code.querySelector("code, a") !== null) continue;
-      if (!(code instanceof HTMLAnchorElement) && code.closest("a") !== null &&
-        anchorTargetPath(code.closest("a") as HTMLAnchorElement) !== null) continue;
-      codes += 1;
-      const hrefPath = code instanceof HTMLAnchorElement ? anchorTargetPath(code) : null;
-      const stored = hrefPath !== null
-        ? anchorFixes.get(anchorKey(textOf(code), hrefPath))
-        : undefined;
-      const path = chatRevealPath({
-        hrefPath: previewPath,
-        textPath: candidateOf(code),
-        fixAbsolutePath: stored === undefined || stored === null ? stored : stored.absolutePath,
-      });
-      if (path === null) {
-        code.querySelector(`button[${BUTTON_ATTR}]`)?.remove();
-        continue;
-      }
-      const oldButton = code.querySelector<HTMLElement>(`button[${BUTTON_ATTR}]`);
-      if (oldButton !== null && oldButton.dataset[PATH_ATTR] !== path) oldButton.remove();
-      candidates += 1;
-      // The repaired path is a file resolveFileAnchors already found.
-      if (stored !== undefined && stored !== null) {
-        wanted += 1;
-        ensureButton(code, path);
-        continue;
-      }
-      const verdict = known.get(path);
-      if (verdict === true) {
-        wanted += 1;
-        ensureButton(code, path);
-        continue;
-      }
-      if (verdict === false) {
-        code.querySelector(`button[${BUTTON_ATTR}]`)?.remove();
-        continue;
-      }
-      pending.add(path);
-    }
-    if (pending.size > 0) scheduleFlush();
-
-    // A live chat mutates constantly, so only report when the numbers that
-    // actually matter move — otherwise this logs once a second forever.
-    const present = scope.querySelectorAll(`button[${BUTTON_ATTR}]`).length;
-    const line = `sweep known=${wanted} buttonsInDom=${present}`;
-    if (line !== lastReport) {
-      lastReport = line;
-      report(`[${threadId}] ${line} (codes=${codes} candidates=${candidates})`);
-    }
-    if (sweepAgain) {
-      sweepAgain = false;
-      // During streaming, coalesce message mutations into at most one full
-      // follow-up scan per 750 ms instead of rescanning every token burst.
-      sweepTimer = window.setTimeout(sweep, 750);
-      return;
-    }
-    sweepQueued = false;
-  };
-
-  const queueSweep = (): void => {
-    if (signal.aborted) return;
-    // Keep the lock until the sweep finishes. Clearing it at the start let
-    // every streaming token schedule another full pass.
-    if (sweepQueued) {
-      sweepAgain = true;
-      return;
-    }
-    sweepQueued = true;
-    sweepTimer = window.setTimeout(sweep, 250);
-  };
-
-  const scheduleFlush = (): void => {
-    if (flushTimer !== null) return;
-    flushTimer = window.setTimeout(() => {
-      flushTimer = null;
-      void flush();
-    }, 400);
-  };
-
-  const flush = (): void => {
-    const batch = Array.from(pending).slice(0, 200);
-    if (batch.length === 0) return;
-    for (const path of batch) pending.delete(path);
-    void after(pathChain, threadId, async () => {
-      const fresh = verdictCache.recall(threadId);
-      for (const [path, exists] of fresh) known.set(path, exists);
-      const still = batch.filter((path) => !known.has(path));
-      if (still.length === 0) {
-        if (!signal.aborted) queueSweep();
-        return;
-      }
-      const version = cacheVersions.get(threadId);
-      let resolved: Set<string>;
-      try {
-        resolved = await validate(still);
-      } catch (cause) {
-        // Leave them unasked rather than caching a transport failure as "no".
-        report(`path check failed: ${cause instanceof Error ? cause.message : String(cause)}`);
-        if (!signal.aborted && pending.size > 0) scheduleFlush();
-        return;
-      }
-      if (version !== cacheVersions.get(threadId)) {
-        if (!signal.aborted) queueSweep();
-        return;
-      }
-      for (const path of still) verdictCache.remember(threadId, path, resolved.has(path));
-      if (signal.aborted) return;
-      for (const path of still) known.set(path, resolved.has(path));
-      report(
-        `validated ${still.length}, known ${resolved.size}: ${Array.from(resolved)
-          .slice(0, 5)
-          .join(" | ")}`,
-      );
-      queueSweep();
-    });
-  };
-
-  const buttonFrom = (target: EventTarget | null): HTMLElement | null => {
-    if (target === null || !(target instanceof Element)) return null;
-    const button = target.closest<HTMLElement>(`button[${BUTTON_ATTR}]`);
-    return button !== null && ownedButtons.has(button) ? button : null;
-  };
-
-  /**
-   * Claim window capture before BB's document capture handles the enclosing
-   * file link, so the tree button keeps its own action. Only the
-   * click may call preventDefault(): doing it on pointerdown or mousedown
-   * cancels the click that would otherwise follow.
-   */
-  const fixedAnchorFrom = (target: EventTarget | null): HTMLElement | null => {
-    if (target === null || !(target instanceof Element)) return null;
-    const anchor = target.closest<HTMLAnchorElement>(`a[${FIXED_ATTR}]`);
-    return anchor !== null && ownedFixes.has(anchor) ? anchor : null;
-  };
-
-  const onEarly = (event: Event): void => {
-    const button = buttonFrom(event.target);
-    if (button === null) {
-      onFixedAnchor(event);
-      return;
-    }
-    event.stopImmediatePropagation();
-    event.stopPropagation();
-    if (event.type !== "click" && event.type !== "auxclick") return;
-    event.preventDefault();
-    const path = button.dataset[PATH_ATTR];
-    if (path === undefined || path === "") return;
-    writeStoredOpen(true);
-    requestReveal(path, threadId);
-  };
-
-  /**
-   * A link bb pointed at a file that is not there. bb would open a preview of
-   * that missing path, so the click is answered here instead — with the file
-   * the link text actually names.
-   */
-  const onFixedAnchor = (event: Event): void => {
-    const anchor = fixedAnchorFrom(event.target);
-    if (anchor === null) return;
-    const absolutePath = anchor.dataset.fileTreeFixedPath;
-    const hostId = anchor.dataset.fileTreeFixedHost;
-    if (absolutePath === undefined || hostId === undefined) return;
-    event.stopImmediatePropagation();
-    event.stopPropagation();
-    if (event.type !== "click" && event.type !== "auxclick") return;
-    event.preventDefault();
-    const isDirectory = anchor.dataset.fileTreeFixedDir === "1";
-    writeStoredOpen(true);
-    if (isDirectory) {
-      // A folder has no preview; showing it in the tree is the whole action.
-      requestReveal(absolutePath, threadId);
-      return;
-    }
-    openFixed({
-      text: textOf(anchor),
-      href: anchor.getAttribute("href") ?? "",
-      absolutePath,
-      hostId,
-      isDirectory,
-    });
-  };
-
-  const opts: AddEventListenerOptions = { capture: true, signal };
-  for (const type of [
-    "pointerdown",
-    "pointerup",
-    "mousedown",
-    "mouseup",
-    "click",
-    "auxclick",
-  ]) {
-    window.addEventListener(type, onEarly, opts);
   }
 
-  const insideChat = (node: Node): boolean => {
-    const element = node instanceof Element ? node : node.parentElement;
-    if (element === null || !scope.contains(element)) return false;
-    return element.closest(CHAT_MESSAGE_SELECTOR) !== null;
-  };
+  function clear(element: Element) {
+    const decoration = displayed.get(element);
+    if (!decoration) return;
+    decoration.button.remove();
+    if (decoration.repair) element.removeAttribute(FIXED_ATTR);
+    displayed.delete(element);
+  }
 
-  const containsChat = (node: Node): boolean => {
-    if (!(node instanceof Element)) return false;
-    if (node.matches(CHAT_MESSAGE_SELECTOR)) return true;
-    return node.querySelector(CHAT_MESSAGE_SELECTOR) !== null;
-  };
+  function entry(key: string) {
+    return stored.get(key) ?? local.get(key);
+  }
+
+  function decorate(element: Element, candidate: ChatCandidate, current: ChatAnswer) {
+    const key = keyOf(candidate);
+    const label = current.targets.length === 1 && ["found", "native"].includes(current.status)
+      ? undefined : `Найти в дереве файлов: ${candidate.text}`;
+    const repair = candidate.href !== undefined && current.status === "found" && current.targets.length === 1 &&
+      (current.repair === true || current.targets[0]!.isDirectory);
+    const before = displayed.get(element);
+    if (before?.key === key && before.repair === repair && before.button.isConnected &&
+        (label === undefined ? before.button.getAttribute("data-search") === null : before.button.title === label)) return;
+    clear(element);
+    const button = makeButton(current.targets.length === 1
+      ? `${current.targets[0].rootPath.replace(/\/$/u, "")}/${current.targets[0].relativePath}`
+      : candidate.text);
+    if (label !== undefined) {
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.setAttribute("data-search", "");
+    }
+    if (repair) element.setAttribute(FIXED_ATTR, "");
+    displayed.set(element, { button, key, repair });
+    element.appendChild(button);
+  }
+
+  function queue() {
+    if (signal.aborted || timer !== undefined) return;
+    timer = setTimeout(sweep, 160);
+  }
+
+  // Unresolved identifiers in code are usually prose. Exact known files
+  // (including Dockerfile and README) always get their normal action.
+  function describable(candidate: ChatCandidate) {
+    return Boolean(candidate.href || /[./-]/u.test(candidate.text) || /^[A-Z][A-Z0-9_]*(?:file)?$/u.test(candidate.text));
+  }
+
+  function scheduleWindow(at: number) {
+    if (retryTimer !== undefined || signal.aborted) return;
+    retryTimer = setTimeout(() => { retryTimer = undefined; queue(); }, Math.max(0, at - Date.now()));
+  }
+
+  function sweep() {
+    timer = undefined;
+    if (signal.aborted || checking) return;
+    const visible = candidatesIn(scope, CHAT_CANDIDATE_LIMIT);
+    const retained = new Set<Element>();
+    const unasked = new Map<string, ChatCandidate>();
+    const now = Date.now();
+    if (now >= windowEnd) { batches = 0; busyRetries = 0; }
+    for (const [element, candidate] of visible) {
+      const key = keyOf(candidate);
+      let record = entry(key);
+      if (record && record.expires <= now && record.answer.targets.length === 0) {
+        stored.delete(key);
+        local.delete(key);
+        record = undefined;
+      }
+      if (record) {
+        if (record.answer.status !== "missing" && (record.answer.targets.length > 0 || describable(candidate))) {
+          decorate(element, candidate, record.answer);
+          retained.add(element);
+        }
+        continue;
+      }
+      if (requested.has(key)) continue;
+      if (batches < BATCHES && busyRetries < 3) unasked.set(key, candidate);
+      else {
+        if (describable(candidate)) {
+          decorate(element, candidate, { status: "deferred", targets: [] });
+          retained.add(element);
+        }
+        if (batches >= BATCHES) scheduleWindow(windowEnd);
+      }
+    }
+    for (const element of displayed.keys()) if (!retained.has(element)) clear(element);
+    if (checking || unasked.size === 0 || batches >= BATCHES) return;
+    const batch = [...unasked].slice(0, CHAT_BATCH);
+    for (const [key, candidate] of batch) requested.set(key, candidate);
+    checking = true;
+    if (now >= windowEnd) windowEnd = now + CHAT_TTL + 350;
+    batches++;
+    void call((id) => transport.check(id, batch.map(([, candidate]) => candidate))).then((results) => {
+      if (!results) return;
+      if (results.every((result) => result.status === "busy")) {
+        batches--;
+        if (++busyRetries < 3) scheduleWindow(Date.now() + busyRetries * 300);
+        return;
+      }
+      batch.forEach(([key, candidate], n) => {
+        if (!requested.has(key)) return;
+        const result = results[n] ?? { status: "error", targets: [] };
+        const record = { candidate, answer: result, expires: Date.now() + CHAT_TTL };
+        const out = ["found", "native", "missing"].includes(result.status) ? stored : local;
+        if (out.size >= CHAT_CANDIDATE_LIMIT) out.delete(out.keys().next().value!);
+        out.set(key, record);
+      });
+    }).catch(() => {
+      if (signal.aborted) return;
+      for (const [key, candidate] of batch) if (requested.has(key)) {
+        local.set(key, { candidate, answer: { status: "error", targets: [] }, expires: Date.now() + CHAT_TTL });
+      }
+    }).finally(() => {
+      for (const [key] of batch) requested.delete(key);
+      checking = false;
+      if (retryTimer === undefined) queue();
+    });
+  }
+
+  function refresh(change?: ChatPathChange) {
+    if (signal.aborted) return;
+    if (dialog && (!change || relevant(dialog.candidate, entry(keyOf(dialog.candidate))?.answer, change))) dialog.close();
+    if (confirming && (!change || relevant(confirming.candidate, entry(keyOf(confirming.candidate))?.answer, change))) {
+      confirming.controller.abort();
+    }
+    for (const records of [stored, local]) for (const [key, record] of records) {
+      if (!change || relevant(record.candidate, record.answer, change)) records.delete(key);
+    }
+    for (const [key, candidate] of requested) {
+      if (!change || relevant(candidate, undefined, change)) requested.delete(key);
+    }
+    for (const [element, decoration] of displayed) if (!entry(decoration.key)) clear(element);
+    queue();
+  }
+
+  async function chooseTarget(element: Element, candidate: ChatCandidate, target: ChatTarget, preview: boolean) {
+    const intent = ++navigation;
+    confirming?.controller.abort();
+    const controller = new AbortController();
+    confirming = { candidate, controller };
+    try {
+      const allowed = await call((id) => transport.confirm(id, target), controller.signal);
+      const current = directCandidate(element);
+      if (intent !== navigation || allowed === undefined || !element.isConnected || !current || keyOf(current) !== keyOf(candidate)) return;
+      if (allowed !== "found") {
+        if (allowed === "missing" || allowed === "expired") {
+          const key = keyOf(candidate);
+          stored.delete(key);
+          local.set(key, { candidate, answer: { status: "missing", targets: [] }, expires: Date.now() + CHAT_TTL });
+          clear(element);
+        }
+        failed(allowed);
+        return;
+      }
+      if (preview && !target.isDirectory) { open(target); return; }
+      writeStoredOpen(true);
+      requestReveal(`${target.rootPath.replace(/\/$/u, "")}/${target.relativePath}`, threadId, {
+        ok: true,
+        relativePath: target.relativePath,
+        isDirectory: target.isDirectory,
+        root: { rootId: target.rootId, hostId: target.hostId, rootPath: target.rootPath, rootName: target.label },
+      });
+    } catch { if (!signal.aborted && !controller.signal.aborted) failed("error"); }
+    finally { if (confirming?.controller === controller) confirming = undefined; }
+  }
+
+  function onEarly(event: Event) {
+    if (!(event.target instanceof Element)) return;
+    const button = event.target.closest(`button[${BUTTON_ATTR}]`);
+    const element = button?.parentElement ?? event.target.closest(`a[${FIXED_ATTR}]`);
+    if (!element) return;
+    const decoration = displayed.get(element);
+    const candidate = directCandidate(element);
+    if (!decoration || !candidate || keyOf(candidate) !== decoration.key ||
+        (button ? button !== decoration.button : !decoration.repair)) return;
+    const record = entry(decoration.key);
+    const current: ChatAnswer = record?.answer ?? { status: "deferred", targets: [] };
+    if (!button && !decoration.repair) return;
+    event.stopImmediatePropagation();
+    if (event.type !== "click" && event.type !== "auxclick") return;
+    event.preventDefault();
+    if (current.targets.length === 1 && ["found", "native"].includes(current.status)) {
+      void chooseTarget(element, candidate, current.targets[0]!, !button);
+      return;
+    }
+    dialog?.close();
+    const lifetime = new AbortController();
+    const close = showChatSearch(decoration.button, candidate, current,
+      (root, cursor) => call((id) => transport.more(id, candidate, root, cursor), lifetime.signal),
+      (chosen) => { void chooseTarget(element, candidate, chosen, candidate.href !== undefined || chosen.location !== null); },
+      () => { lifetime.abort(); if (dialog?.close === close) dialog = undefined; });
+    dialog = { candidate, close };
+  }
+
+  for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "auxclick"]) {
+    window.addEventListener(type, onEarly, { capture: true, signal });
+  }
 
   const observer = new MutationObserver((records) => {
-    // The tree, toasts, and the composer rewrite the document constantly.
-    // Only a change inside a chat message, or a newly inserted message, can
-    // add a path. Checking the mutation target's whole subtree would match
-    // every body update, because the messages are already in the document.
-    const relevant = records.some(
-      (record) =>
-        insideChat(record.target) ||
-        Array.from(record.addedNodes).some(
-          (node) => insideChat(node) || containsChat(node),
-        ),
-    );
-    if (relevant) queueSweep();
+    const relevant = records.some((record) => {
+      const element = record.target instanceof Element ? record.target : record.target.parentElement;
+      if (element?.closest(CHAT_MESSAGE_SELECTOR) && !element.closest(`button[${BUTTON_ATTR}]`)) {
+        return record.type !== "childList" ||
+          [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)].some((node) =>
+            !(node instanceof Element && node.hasAttribute(BUTTON_ATTR)));
+      }
+      return Array.from(record.addedNodes).some((node) => node instanceof Element &&
+        (node.matches(CHAT_MESSAGE_SELECTOR) || node.querySelector(CHAT_MESSAGE_SELECTOR)));
+    });
+    if (relevant) queue();
   });
-  observer.observe(scope.nodeType === Node.DOCUMENT_NODE ? (scope as Document).body : scope, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["href"] });
-  const refresh = (): void => {
-    if (signal.aborted) return;
-    cacheVersions.set(threadId, (cacheVersions.get(threadId) ?? 0) + 1);
-    verdictCache.invalidate(threadId, () => true);
-    anchorCache.invalidate(threadId, () => true);
-    known.clear();
-    anchorFixes.clear();
-    queueSweep();
-  };
-  window.addEventListener("focus", refresh, { signal });
-  signal.addEventListener(
-    "abort",
-    () => {
-      observer.disconnect();
-      if (sweepTimer !== null) window.clearTimeout(sweepTimer);
-      if (flushTimer !== null) window.clearTimeout(flushTimer);
-      if (anchorTimer !== null) window.clearTimeout(anchorTimer);
-      for (const button of ownedButtons) button.remove();
-      ownedButtons.clear();
-      for (const anchor of ownedFixes) clearFix(anchor);
-      ownedFixes.clear();
-    },
-    { once: true },
-  );
+  observer.observe(scope.nodeType === Node.DOCUMENT_NODE ? (scope as Document).body : scope, {
+    childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["href"],
+  });
+  signal.addEventListener("abort", () => {
+    observer.disconnect();
+    if (timer !== undefined) clearTimeout(timer);
+    if (retryTimer !== undefined) clearTimeout(retryTimer);
+    dialog?.close();
+    for (const id of active) transport.release(id);
+    for (const element of displayed.keys()) clear(element);
+    active.clear();
+  }, { once: true });
 
-  queueSweep();
+  queue();
   return { refresh };
 }

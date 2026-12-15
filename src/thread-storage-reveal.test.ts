@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { statHostPath } from "./host-listing";
-import { resolveInWorkspace, resolvePaths } from "./reveal";
+import { resolveInWorkspace } from "./reveal";
 import { resolveRoot } from "./roots";
 
 async function fixture(run: (f: { bb: BbPluginApi; storage: string; project: string; requests: () => number }) => Promise<void>, noEnvironment = false) {
@@ -26,6 +26,7 @@ async function fixture(run: (f: { bb: BbPluginApi; storage: string; project: str
       },
       environments: { get: async () => ({ id: "env-1", hostId: "project-host", path: project }) },
       projects: { list: async () => [] },
+      system: { config: async () => ({ primaryHostId: "project-host" }) },
     },
     log: { warn: () => {} },
   } as unknown as BbPluginApi;
@@ -34,7 +35,7 @@ async function fixture(run: (f: { bb: BbPluginApi; storage: string; project: str
 }
 const noSearch = async () => [];
 
-test("all five screenshot links validate in one storage-location request and reveal on the owning host", () => fixture(async ({ bb, storage, project, requests }) => {
+test("the explicit tree reveal opens five storage links on the owning host", () => fixture(async ({ bb, storage, project, requests }) => {
   const files = ["transcript.md", "transcript.pdf", "summary.md", "summary.pdf", "workshop-materials.zip"];
   const paths = files.map((file) => path.join(storage, "workshop", file));
   for (const file of paths) await writeFile(file, "document");
@@ -44,9 +45,6 @@ test("all five screenshot links validate in one storage-location request and rev
     seen.push(root);
     return statHostPath(root, relative);
   };
-  const known = await resolvePaths(bb, { threadId: "thread-current", paths }, noSearch, probe);
-  assert.deepEqual(known.known, paths);
-  assert.equal(requests(), 1);
   for (const file of paths) {
     const reveal = await resolveInWorkspace(bb, { threadId: "thread-current", path: file }, noSearch, probe);
     assert.equal(reveal.ok, true);
@@ -63,7 +61,6 @@ test("thread files work before an environment has been assigned", () => fixture(
   const file = path.join(storage, "workshop", "summary.md");
   await writeFile(file, "summary");
   const probe = (_hostId: string, root: string, relative: string) => statHostPath(root, relative);
-  assert.deepEqual((await resolvePaths(bb, { threadId: "thread-current", paths: [file] }, noSearch, probe)).known, [file]);
   assert.equal((await resolveInWorkspace(bb, { threadId: "thread-current", path: file }, noSearch, probe)).ok, true);
 }, true));
 
@@ -74,13 +71,17 @@ test("storage lookup refuses missing files, adjacent paths, traversal, and symli
   const paths = [path.join(storage, "missing.md"), outside, `${storage}/../thread-other/secret.md`, path.join(storage, "outside", "secret.md")];
   const seen: string[] = [];
   const probe = (_hostId: string, root: string, relative: string) => { seen.push(root); return statHostPath(root, relative); };
-  assert.deepEqual((await resolvePaths(bb, { threadId: "thread-current", paths }, noSearch, probe)).known, []);
+  for (const raw of paths) {
+    assert.equal((await resolveInWorkspace(bb, { threadId: "thread-current", path: raw }, noSearch, probe)).ok, false);
+  }
   assert.ok(seen.every((root) => root === storage || root === project));
 }));
 
 test("ordinary project paths do not request storage metadata", () => fixture(async ({ bb, project, requests }) => {
   await writeFile(path.join(project, "local.md"), "local");
   const probe = (_hostId: string, root: string, relative: string) => statHostPath(root, relative);
-  assert.deepEqual((await resolvePaths(bb, { threadId: "thread-current", paths: ["local.md", path.join(project, "local.md")] }, noSearch, probe)).known.length, 2);
+  for (const raw of ["local.md", path.join(project, "local.md")]) {
+    assert.equal((await resolveInWorkspace(bb, { threadId: "thread-current", path: raw }, noSearch, probe)).ok, true);
+  }
   assert.equal(requests(), 0);
 }));

@@ -1,5 +1,7 @@
+import type { RevealResult } from "../contract";
+
 /** Latest chat reveal stays queued until a ready tree completes it. */
-export interface RevealRequest { path: string; threadId: string }
+export interface RevealRequest { path: string; threadId: string; resolved?: Extract<RevealResult, { ok: true }> }
 export interface RevealDelivery { generation: number; acknowledge(): void }
 type RevealListener = (request: RevealRequest, delivery: RevealDelivery) => void;
 
@@ -28,10 +30,10 @@ function deliver(listener: RevealListener): void {
   });
 }
 
-export function requestReveal(rawPath: string, threadId: string): void {
+export function requestReveal(rawPath: string, threadId: string, resolved?: RevealRequest["resolved"]): void {
   const path = rawPath.trim();
   if (path === "") return;
-  pending = { request: { path, threadId }, generation: supersedeReveal() };
+  pending = { request: { path, threadId, ...(resolved ? { resolved } : {}) }, generation: supersedeReveal() };
   for (const listener of Array.from(listeners)) deliver(listener);
 }
 

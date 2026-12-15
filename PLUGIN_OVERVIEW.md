@@ -10,7 +10,7 @@ The tree sits in its own card on the right of the BB window, next to the thread 
 
 In a thread or on the New Thread page, click a file to open BB's default preview. Right-click to add its absolute path to an open chat draft, create a blank `.md` in that folder (or the file's parent), delete a file, copy a relative or absolute path, copy the file itself onto the clipboard, or reveal the item in the system file manager. When several drafts are open, choose the target in the menu. Right-click the root name to create the markdown file at the top of the tree. A newly created `.md` opens in the external editor. **Open in default app** opens a file in the app the system assigns to its type, the same as a double-click in Finder or Explorer. When Markdown PRO is installed, right-click a Markdown file and choose Open in preview to see it in BB's standard preview instead of the editor.
 
-Search and chat paths ask the same question of the same index. When a message names a path, the tree can jump to it. A bare file name works too: the search roots are indexed by name, so `AGENTS-base.md` lands on the file even when nothing in the message says which folder it is in. If the hit is in another folder, the tree re-roots there instead of reporting a miss.
+Chat paths reuse directory snapshots and the file-name index within a bounded background search. Exact links keep BB's normal opening behavior. A bare file name can match a nested file; when several files match, choose the target. If only part of the search area has been checked, select a folder and continue the search. The tree can show the verified branch without listing every ancestor; use **Show folder contents** to load the full listing.
 
 ## How it works
 

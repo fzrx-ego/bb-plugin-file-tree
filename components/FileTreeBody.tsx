@@ -361,6 +361,13 @@ function TreeRow({
           {childState.message}
         </p>
       ) : null}
+      {isOpen && childState?.status === "ready" && childState.preview ? (
+        <button type="button" className="px-2 text-xs text-muted-foreground"
+          style={{ paddingLeft: 20 + (depth + 1) * 10 }}
+          onClick={() => tree.showFolderContents(entry.relativePath)}>
+          Show folder contents
+        </button>
+      ) : null}
       {isOpen && childState?.status === "ready"
         ? childState.entries.map((child) => (
             <TreeRow
@@ -448,6 +455,11 @@ export function FileTreeBody({ tree, enabled, showFolderSizes }: {
       )}
       {root?.status === "error" ? (
         <p className="px-2 text-[11px] text-destructive">{root.message}</p>
+      ) : null}
+      {root?.status === "ready" && root.preview ? (
+        <button type="button" className="px-2 text-xs text-muted-foreground" onClick={() => tree.showFolderContents("")}>
+          Show folder contents
+        </button>
       ) : null}
       {root?.status === "ready"
         ? root.entries.map((entry) => (

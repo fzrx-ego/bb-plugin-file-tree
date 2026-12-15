@@ -109,14 +109,6 @@ export type SearchHit = z.infer<typeof searchHitSchema>;
  * A chat link bb aimed at a file that is not there, and the file the same text
  * really names. `text` and `href` identify the anchor the fix belongs to.
  */
-export const anchorFixSchema = z.object({
-  text: z.string(),
-  href: z.string(),
-  absolutePath: z.string(),
-  hostId: z.string(),
-  isDirectory: z.boolean(),
-});
-export type AnchorFix = z.infer<typeof anchorFixSchema>;
 
 export const gitEntrySchema = z.object({
   relativePath: z.string(), index: z.string(), worktree: z.string(),
@@ -220,15 +212,6 @@ export const rpcContract = defineRpcContract({
     input: z.object({ message: z.string().max(2000) }).strict(),
     output: z.object({ ok: z.boolean() }),
   },
-  resolvePaths: {
-    input: z
-      .object({
-        threadId: z.string().min(1),
-        paths: z.array(z.string().trim().min(1).max(4096)).max(200),
-      })
-      .strict(),
-    output: z.object({ known: z.array(z.string()) }),
-  },
   /**
    * Find a file by name, or by part of its path, across the thread workspace
    * and the search roots. This is the typed query behind the tree's search
@@ -245,27 +228,9 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: z.object({ hits: z.array(searchHitSchema) }),
   },
-  /**
-   * Which of these chat links point at a file that does not exist, and where
-   * the linked text actually lives. bb resolves a path written in a message
-   * against the thread's own workspace root, so a message that names a file in
-   * another project links to a path that was never there.
-   */
-  resolveFileAnchors: {
-    input: z
-      .object({
-        threadId: z.string().min(1),
-        anchors: z
-          .array(
-            z.object({
-              text: z.string().trim().min(1).max(512),
-              href: z.string().trim().min(1).max(4096),
-            }),
-          )
-          .max(100),
-      })
-      .strict(),
-    output: z.object({ fixes: z.array(anchorFixSchema) }),
+  listChatFolderPreview: {
+    input: z.object({ rootId: z.string().min(1), relativePath: z.string().max(4096), showSkipped: z.boolean() }).strict(),
+    output: z.object({ entries: z.array(treeEntrySchema).max(32) }),
   },
   listDir: {
     input: z
