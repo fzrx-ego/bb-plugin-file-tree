@@ -4,7 +4,7 @@ import type { Dir } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { CHAT_PAGE, CHAT_TTL, type HostChatInput, type HostChatOutput, type HostDirEntry } from "../chat-search-contract";
-import { resolveUnderRoot } from "./paths";
+import { inside, isAbsolute, resolveUnderRoot } from "./paths";
 
 const MAX_HANDLES = 24;
 interface Page { dir: Dir; key: string; realPath: string; mtime: number; timer: ReturnType<typeof setTimeout> }
@@ -18,12 +18,12 @@ function absent(error: unknown): boolean {
 }
 
 async function confined(root: string, relative: string, signal: AbortSignal) {
-  const lexical = resolveUnderRoot(root, relative);
+  const lexical = resolveUnderRoot(root, relative, path);
   signal.throwIfAborted();
   const realRoot = await realpath(root);
   signal.throwIfAborted();
   const realTarget = relative === "" ? realRoot : await realpath(lexical);
-  resolveUnderRoot(realRoot, realTarget);
+  if (!inside(realRoot, realTarget, path)) throw new Error("path escapes the workspace");
   signal.throwIfAborted();
   return realTarget;
 }
@@ -46,7 +46,7 @@ export function createChatHost() {
     signal.throwIfAborted();
     if (disposed) return { kind: "expired" };
     if (input.kind === "home") return { kind: "home", path: homedir() };
-    if (!path.isAbsolute(input.rootPath)) return { kind: "error" };
+    if (!isAbsolute(input.rootPath, path)) return { kind: "error" };
     if (input.kind === "stat") {
       try {
         const target = await confined(input.rootPath, input.relativePath, signal);

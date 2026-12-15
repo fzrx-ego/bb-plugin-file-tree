@@ -10,15 +10,15 @@ const id = z.string().min(1).max(128);
 const uuid = z.string().uuid();
 const path = z.string().max(4096);
 const name = path.min(1);
-export const chatCandidate = z.object({ text: name, href: name.optional() }).strict();
-export type ChatCandidate = z.infer<typeof chatCandidate>;
-export type ScanCandidate = ChatCandidate & { scope?: string; cursor?: string };
-
 export const chatLocation = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("line"), line: z.number().int().positive(), column: z.number().int().positive().nullable() }),
   z.object({ kind: z.literal("range"), startLine: z.number().int().positive(), endLine: z.number().int().positive() }),
 ]).nullable();
 export type ChatLocation = z.infer<typeof chatLocation>;
+
+export const chatCandidate = z.object({ text: name, href: name.optional(), hrefLocation: chatLocation.optional() }).strict();
+export type ChatCandidate = z.infer<typeof chatCandidate>;
+export type ScanCandidate = ChatCandidate & { scope?: string; cursor?: string };
 
 export function splitLocation(raw: string): { file: string; location: ChatLocation } {
   const hash = /#L([1-9]\d*)(?:-L?([1-9]\d*))?$/u.exec(raw);
@@ -26,7 +26,7 @@ export function splitLocation(raw: string): { file: string; location: ChatLocati
   const suffix = hash ?? colon;
   const first = Number(suffix?.[1]);
   const second = suffix?.[2] === undefined ? null : Number(suffix[2]);
-  if (!suffix || !Number.isSafeInteger(first) || (second !== null && !Number.isSafeInteger(second))) {
+  if (!suffix || (suffix.index === 1 && /^[a-z]:/iu.test(raw)) || !Number.isSafeInteger(first) || (second !== null && !Number.isSafeInteger(second))) {
     return { file: raw.trim(), location: null };
   }
   return {

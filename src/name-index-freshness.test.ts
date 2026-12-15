@@ -7,6 +7,7 @@ const directory = (name: string) => ({ name, isDirectory: () => true, isFile: ()
 const file = (name: string) => ({ name, isDirectory: () => false, isFile: () => true });
 let broad = false;
 mock.module("node:fs/promises", () => ({
+  realpath: async (target: string) => target,
   stat: async (target: string) => ({ mtimeMs: broad && target === root ? 2 : 1 }),
   readdir: async (target: string) => target === root
     ? broad ? Array.from({ length: 10_000 }, (_, n) => directory(`sibling-${n}`)) : [directory("child")]

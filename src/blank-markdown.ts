@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { resolveUnderRoot, toRelativePath } from "./paths";
+import { canonicalRelative, resolveUnderRoot, rootRules } from "./paths";
 import { resolveRoot } from "./roots";
 import { nextUntitledMarkdownName } from "./untitled-name";
 
@@ -32,8 +32,10 @@ export async function createBlankMarkdown(
   }
 
   let directoryAbsolute: string;
+  let directory: string;
   try {
-    directoryAbsolute = resolveUnderRoot(root.rootPath, input.directoryRelativePath);
+    directory = canonicalRelative(input.directoryRelativePath, rootRules(root.rootPath));
+    directoryAbsolute = resolveUnderRoot(root.rootPath, directory);
   } catch (cause) {
     return {
       ok: false,
@@ -61,9 +63,9 @@ export async function createBlankMarkdown(
   for (let attempt = 0; attempt < 20; attempt++) {
     const name = nextUntitledMarkdownName(existing);
     const relativePath =
-      input.directoryRelativePath === ""
+      directory === ""
         ? name
-        : `${input.directoryRelativePath}/${name}`;
+        : `${directory}/${name}`;
     let absolute: string;
     try {
       absolute = resolveUnderRoot(root.rootPath, relativePath);
@@ -87,7 +89,7 @@ export async function createBlankMarkdown(
         existing.push(name);
         continue;
       }
-      return { ok: true, relativePath: toRelativePath(root.rootPath, absolute) };
+      return { ok: true, relativePath };
     } catch (cause) {
       return {
         ok: false,

@@ -23,6 +23,7 @@
 import { readdir, stat } from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import path from "node:path";
+import { inside } from "./paths";
 import { SKIP_DIR_NAMES } from "../contract";
 import type { RevealRoot } from "../contract";
 import { mapLimit } from "./pool";
@@ -97,11 +98,7 @@ function outermost(roots: readonly RevealRoot[]): RevealRoot[] {
 }
 
 function isInside(parent: string, child: string): boolean {
-  const base = path.resolve(parent);
-  const target = path.resolve(child);
-  if (base === target) return true;
-  const prefix = base.endsWith(path.sep) ? base : `${base}${path.sep}`;
-  return target.startsWith(prefix);
+  return inside(parent, child, path);
 }
 
 function describe(absolutePath: string): Pick<IndexedFile, "lowerPath" | "depth"> {
@@ -537,7 +534,7 @@ export function readyNameMatches(root: string, basename: string): string[] {
   return (cached.index.byName.get(basename.toLowerCase()) ?? [])
     .slice(0, 8)
     .filter((file) => isInside(root, file.absolutePath))
-    .map((file) => path.relative(root, file.absolutePath));
+    .map((file) => path.relative(root, file.absolutePath).split(path.sep).join("/"));
 }
 
 export function invalidateNameIndex(changed: string): void {

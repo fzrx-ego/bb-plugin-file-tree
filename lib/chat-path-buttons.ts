@@ -1,3 +1,4 @@
+import { joinTreePath, slashPath, windowsAbsolute } from "./path-syntax";
 import { requestReveal } from "./reveal-bus";
 import { writeStoredOpen } from "./rail-state";
 import {
@@ -63,6 +64,9 @@ function candidateOf(code: Element): string | null {
   const text = textOf(code);
   if (text.length < 3 || text.length > 512) return null;
   const file = splitLocation(text).file;
+  const slash = slashPath(file, true);
+  if (windowsAbsolute(file)) return /[<>:"|?\r\n]/u.test(slash.slice(2)) ? null : text;
+  if (file.includes("\\")) return CANDIDATE_RE.test(slash) ? text : null;
   return (file.includes("/") ? CANDIDATE_RE : BARE_NAME_RE).test(file) ? text : null;
 }
 
@@ -94,12 +98,22 @@ function makeButton(path: string): HTMLButtonElement {
 
 /** BB preview links expose their file target as an absolute or file: href. */
 export function filePathFromHref(href: string): string | null {
-  if (!href.startsWith("file:") && !href.startsWith("/")) return null;
+  // Protocol-relative web links belong to BB/the browser. UNC file links use file://.
+  if (!/^file:/iu.test(href) && (!href.startsWith("/") || href.startsWith("//"))) return null;
   try {
-    const url = new URL(href, "file:///");
-    if (url.protocol !== "file:") return null;
-    if (url.host !== "") return null;
-    return decodeURIComponent(url.pathname);
+    // A literal backslash in a POSIX link is data; WHATWG treats it as a slash.
+    const url = new URL(/^file:/iu.test(href) ? href : href.replaceAll("\\", "%5C"), "file:///");
+    if (url.protocol !== "file:" || /%2f/iu.test(url.pathname)) return null;
+    const pathname = decodeURIComponent(url.pathname);
+    if (pathname.includes("\0")) return null;
+    const drive = /^file:/iu.test(href) && /^\/[a-z]:\//iu.test(pathname);
+    if (url.host || drive) {
+      if (/%5c/iu.test(url.pathname)) return null;
+      const host = /^file:\/\/([^/\\?#]+)/iu.exec(href)?.[1] ?? url.host;
+      const target = url.host ? `\\\\${host}${pathname.replaceAll("/", "\\")}` : pathname.slice(1);
+      return windowsAbsolute(target) ? target : null;
+    }
+    return pathname;
   } catch {
     return null;
   }
@@ -117,7 +131,7 @@ export interface ChatPathTransport {
   release(requestId: string): void;
 }
 export interface ChatPathChange { rootPath: string; hostId: string; relativePaths: string[]; exact?: boolean }
-const keyOf = ({ text, href }: ChatCandidate) => JSON.stringify([text, href]);
+const keyOf = ({ text, href, hrefLocation }: ChatCandidate) => JSON.stringify([text, href, hrefLocation]);
 type Entry = { candidate: ChatCandidate; answer: ChatAnswer; expires: number };
 const panels = new Map<string, Map<string, Entry>>();
 const MAX_PANELS = 12;
@@ -135,7 +149,7 @@ function directCandidate(element: Element): ChatCandidate | null {
       const hash = new URL(element.getAttribute("href")!, "file:///").hash;
       if (/^#L[1-9]\d*(?:-L?[1-9]\d*)?$/u.test(hash)) location = hash;
     } catch { /* an invalid URL was already rejected by anchorTargetPath */ }
-    return { text: text || href, href: href + location };
+    return { text: text || href, href, hrefLocation: splitLocation(location).location };
   }
   if (element.closest("a")) return null;
   const text = candidateOf(element);
@@ -161,22 +175,26 @@ function candidatesIn(scope: Document | Element, limit: number) {
 }
 
 function relevant(candidate: ChatCandidate, record: ChatAnswer | undefined, change: ChatPathChange): boolean {
-  const names = (value: string) => splitLocation(value).file.normalize("NFD").toLowerCase().split("/").filter(Boolean);
-  const candidateNames = [...names(candidate.text), ...names(candidate.href ?? "")];
+  const windows = windowsAbsolute(change.rootPath);
+  const comparison = (value: string) => windows ? slashPath(value, true).toLowerCase() : value;
+  const names = (value: string) => slashPath(value, windows).normalize("NFD").toLowerCase().split("/").filter(Boolean);
+  const within = (parent: string, child: string) => {
+    const base = comparison(parent).replace(/\/+$/u, "");
+    const target = comparison(child).replace(/\/+$/u, "");
+    return target === base || target.startsWith(base + "/");
+  };
+  const href = candidate.hrefLocation === undefined ? splitLocation(candidate.href ?? "").file : candidate.href ?? "";
+  const candidateNames = [...names(splitLocation(candidate.text).file), ...names(href)];
   const roots = [...(record?.scopes ?? []), ...(record?.targets ?? [])];
   const applies = roots.some((root) => root.hostId === change.hostId &&
-    (root.rootPath === change.rootPath || root.rootPath.startsWith(change.rootPath + "/") ||
-      change.rootPath.startsWith(root.rootPath + "/")));
+    (within(change.rootPath, root.rootPath) || within(root.rootPath, change.rootPath)));
   if (change.exact === false || change.relativePaths.length === 0 || change.relativePaths.includes("")) return applies || roots.length === 0;
   for (const changed of change.relativePaths) {
-    const absolute = `${change.rootPath.replace(/\/$/u, "")}/${changed}`;
-    if (record?.targets.some((t) => {
-      const target = `${t.rootPath.replace(/\/$/u, "")}/${t.relativePath}`.replace(/\/$/u, "");
-      return t.hostId === change.hostId && (target === absolute || target.startsWith(absolute + "/"));
-    })) return true;
+    const absolute = joinTreePath(change.rootPath, changed);
+    if (record?.targets.some((t) => t.hostId === change.hostId && within(absolute, joinTreePath(t.rootPath, t.relativePath)))) return true;
     const filename = names(changed).at(-1);
     if (filename && candidateNames.includes(filename) &&
-        (roots.length === 0 || applies || candidate.href?.startsWith(change.rootPath + "/"))) return true;
+        (roots.length === 0 || applies || within(change.rootPath, href))) return true;
   }
   return false;
 }
@@ -248,7 +266,7 @@ export function mountChatPathButtons(
         (label === undefined ? before.button.getAttribute("data-search") === null : before.button.title === label)) return;
     clear(element);
     const button = makeButton(current.targets.length === 1
-      ? `${current.targets[0].rootPath.replace(/\/$/u, "")}/${current.targets[0].relativePath}`
+      ? joinTreePath(current.targets[0].rootPath, current.targets[0].relativePath)
       : candidate.text);
     if (label !== undefined) {
       button.title = label;
@@ -268,7 +286,7 @@ export function mountChatPathButtons(
   // Unresolved identifiers in code are usually prose. Exact known files
   // (including Dockerfile and README) always get their normal action.
   function describable(candidate: ChatCandidate) {
-    return Boolean(candidate.href || /[./-]/u.test(candidate.text) || /^[A-Z][A-Z0-9_]*(?:file)?$/u.test(candidate.text));
+    return Boolean(candidate.href || /[.\\/-]/u.test(candidate.text) || /^[A-Z][A-Z0-9_]*(?:file)?$/u.test(candidate.text));
   }
 
   function scheduleWindow(at: number) {
@@ -380,7 +398,7 @@ export function mountChatPathButtons(
       }
       if (preview && !target.isDirectory) { open(target); return; }
       writeStoredOpen(true);
-      requestReveal(`${target.rootPath.replace(/\/$/u, "")}/${target.relativePath}`, threadId, {
+      requestReveal(joinTreePath(target.rootPath, target.relativePath), threadId, {
         ok: true,
         relativePath: target.relativePath,
         isDirectory: target.isDirectory,

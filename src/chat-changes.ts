@@ -25,12 +25,12 @@ export function collectChanges(rows: Row[], threadId: string, changes: Snapshot[
   }
 }
 
-export function createChatChangesReader(bb: BbPluginApi, getTreeRoot: () => Promise<string | undefined>) {
+export function createChatChangesReader(bb: BbPluginApi) {
   const cache = cachedRead<Snapshot>(10000);
   return async (threadId: string): Promise<Snapshot> => cache(threadId, async () => {
     const options = { threadId, includeNestedRows: "true", summaryOnly: "false", segmentLimit: "100" } as const;
     const [workspace, latest] = await Promise.all([
-      getTreeRoot().then((treeRoot) => workspaceForThread(bb, threadId, treeRoot)),
+      workspaceForThread(bb, threadId),
       bb.sdk.threads.timeline(options),
     ]);
     const changes: Snapshot["changes"] = [];

@@ -30,6 +30,8 @@ Object.assign(globalThis, {
   Node: dom.window.Node, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,
   HTMLAnchorElement: dom.window.HTMLAnchorElement, MutationObserver: dom.window.MutationObserver,
   AbortController: dom.window.AbortController, CustomEvent: dom.window.CustomEvent,
+  DOMRect: dom.window.DOMRect, HTMLInputElement: dom.window.HTMLInputElement,
+  NodeFilter: dom.window.NodeFilter, getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
 });
 let connection = "connected";
 let freshSdkIdentities = false;
@@ -44,9 +46,14 @@ let overrideStat: ((input: any) => Promise<any>) | null = null;
 let overrideResolve: ((input: any) => Promise<any>) | null = null;
 let overridePaths: ((input: any) => Promise<any>) | null = null;
 let overrideAnchors: ((input: any) => Promise<any>) | null = null;
+let extraChangesRpc: ((method: string) => unknown) | null = null;
 let previewResult: boolean | Error = true;
+let openExternal: ((input: unknown) => boolean) | undefined;
+let nativeOpen: { ok: true } | { ok: false; message: string } | undefined;
 const rpc = { call: async (method: string, input: any) => {
   calls.push({ method, input });
+  if (extraChangesRpc && (method === "gitSnapshot" || method === "chatChanges")) return extraChangesRpc(method);
+  if (method === "openWithDefaultApp" && nativeOpen) return nativeOpen;
   if (method === "clientLog") return { ok: true };
   if (method === "checkChatPaths") {
     if (overridePaths) return overridePaths(input);
@@ -76,10 +83,13 @@ const rpc = { call: async (method: string, input: any) => {
 mock.module("@get-bb/plugin-sdk/app", () => ({
   useBbContext: () => ({ projectId: null, threadId: null }),
   useRpc: () => freshSdkIdentities ? { call: rpc.call } : rpc,
-  useBbNavigate: () => ({ experimental_openFilePreview: () => {
-    if (previewResult instanceof Error) throw previewResult;
-    return previewResult;
-  } }),
+  useBbNavigate: () => ({
+    experimental_openFilePreview: () => {
+      if (previewResult instanceof Error) throw previewResult;
+      return previewResult;
+    },
+    experimental_openFileExternally: (input: unknown) => openExternal?.(input) ?? false,
+  }),
   useSettings: () => ({ values: { showSkipped }, isLoading: false }),
   useRealtimeConnectionState: () => connection,
   useRealtime: (_channel: string, fn: (payload: unknown) => void) => {
@@ -116,6 +126,9 @@ afterEach(async () => {
   supersedeReveal();
   if (mounted) await act(async () => { mounted!.unmount(); });
   freshSdkIdentities = false;
+  extraChangesRpc = null;
+  openExternal = undefined;
+  nativeOpen = undefined;
   mounted = null; watchManager?.dispose(); document.body.innerHTML = "";
   if (rootPath) await rm(rootPath, { recursive: true, force: true });
 });
@@ -474,4 +487,97 @@ test("chat reveal displays its verified branch before any ancestor listing, with
   await until(() => model.dirs["wide/child"]?.status === "ready" &&
     calls.slice(before).some((call) => call.method === "listDir" && call.input.relativePath === "wide/child"));
   await flush();
+});
+
+test("Windows ChangesPanel keeps the order and reveals the moved target with Git status", async () => {
+  await setup();
+  const { ChangesPanel } = await import("../components/ChangesPanel");
+  const windowsWorkspace = { ...workspace, hostId: "win-host", rootPath: "C:\\Repo", environmentId: "env-win" };
+  const revealed: unknown[] = [];
+  const modelForPanel = { ...model, reveal: async (...args: unknown[]) => { revealed.push(args); return null; } };
+  extraChangesRpc = (method) => {
+    if (method === "chatChanges") return { workspace: windowsWorkspace, hasOlderRows: false, changes: [
+      { eventId: "move", sourceSeqEnd: 3, path: "OLD.md", movePath: "src\\Мой файл.md", kind: "moved" },
+      { eventId: "edit", sourceSeqEnd: 2, path: "C:/Repo/Edit.md", kind: "modified" },
+      { eventId: "ambiguous", sourceSeqEnd: 1, path: "C:wrong.md", kind: "modified" },
+    ] };
+    return { entries: [{ relativePath: "src/Мой файл.md", index: "R", worktree: " " }] };
+  };
+  await act(async () => { mounted!.render(createElement(ChangesPanel, {
+    tree: modelForPanel, workspace: windowsWorkspace, threadId: "thread-win", enabled: true,
+  })); });
+  await act(async () => { document.querySelector("button")!.click(); });
+  const buttons = Array.from(document.querySelectorAll("button")).slice(-3);
+  assert.match(buttons[0]!.textContent!, /OLD\.md → src\\Мой файл\.md.*Переименован/u);
+  assert.match(buttons[1]!.textContent!, /C:\/Repo\/Edit\.md/u);
+  assert.equal(buttons[2]!.disabled, true);
+  await act(async () => { buttons[0]!.click(); buttons[1]!.click(); });
+  assert.deepEqual(revealed, [["C:\\Repo\\src\\Мой файл.md", { threadId: "thread-win" }], ["C:/Repo/Edit.md", { threadId: "thread-win" }]]);
+});
+
+test("opening or closing a child keeps the existing root watch and avoids extra root listings", async () => {
+  await setup();
+  await mkdir(path.join(rootPath, "Docs"));
+  await until(() => names().includes("Docs"));
+  const rootReads = () => calls.filter(({ method, input }) => method === "listDir" && input.relativePath === "").length;
+  const reads = rootReads();
+  await act(async () => { model.toggleDir("Docs"); });
+  await until(() => watchManager.counts().watches === 2 && model.dirs["Docs"]?.status === "ready");
+  await act(async () => { model.toggleDir("Docs"); });
+  await until(() => watchManager.counts().watches === 1);
+  assert.equal(rootReads(), reads);
+});
+
+
+test("Open in default app delegates only remote native refusals to BB with the owning host and path", async () => {
+  await setup();
+  const { FileTreeBody } = await import("../components/FileTreeBody");
+  const entry = { name: "отчёт.txt", relativePath: "Docs/отчёт.txt", kind: "file" as const };
+  const remote = { ...workspace, hostId: "win-remote", rootId: "remote-root", rootPath: "D:\\Projects" };
+  const externalCalls: unknown[] = [];
+  let accepted = true;
+  openExternal = (target) => { externalCalls.push(target); return accepted; };
+  const renderTree = (active: typeof workspace) => act(async () => {
+    mounted!.render(createElement(FileTreeBody, {
+      tree: { ...model, active, dirs: { "": { status: "ready", entries: [entry] } } },
+      enabled: true, showFolderSizes: false,
+    }));
+  });
+  const openFromMenu = async () => {
+    const row = document.querySelector<HTMLButtonElement>('button[title="Docs/отчёт.txt"]');
+    assert.ok(row);
+    await act(async () => {
+      row.dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+    });
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((element) => element.textContent?.trim() === "Open in default app");
+    assert.ok(item);
+    await act(async () => { item.click(); });
+  };
+  const remoteRefusal = "This file is on another computer.";
+  const target = { target: { kind: "host", hostId: "win-remote", path: "D:\\Projects\\Docs\\отчёт.txt" }, location: null };
+  nativeOpen = { ok: false, message: remoteRefusal };
+  await renderTree(remote);
+  await openFromMenu();
+  assert.deepEqual(externalCalls, [target]);
+  assert.deepEqual(errors, []);
+
+  accepted = false;
+  await openFromMenu();
+  assert.deepEqual(externalCalls, [target, target]);
+  assert.deepEqual(errors, [remoteRefusal]);
+
+  nativeOpen = { ok: false, message: "Access denied" };
+  await openFromMenu();
+  assert.deepEqual(externalCalls, [target, target]);
+  assert.deepEqual(errors, [remoteRefusal, "Access denied"]);
+
+  nativeOpen = { ok: true };
+  await renderTree(workspace);
+  await openFromMenu();
+  assert.deepEqual(externalCalls, [target, target]);
+  assert.deepEqual(errors, [remoteRefusal, "Access denied"]);
+  const nativeRequests = calls.filter(({ method }) => method === "openWithDefaultApp");
+  assert.deepEqual(nativeRequests.map(({ input }) => input), [remote, remote, remote, workspace]
+    .map(({ rootId }) => ({ rootId, relativePath: entry.relativePath })));
 });

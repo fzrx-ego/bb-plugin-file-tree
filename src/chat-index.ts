@@ -1,4 +1,4 @@
-import path from "node:path";
+import { inside } from "./paths";
 import { CHAT_TTL, type HostDirEntry } from "../chat-search-contract";
 import { SKIP_DIR_NAMES } from "../contract";
 
@@ -115,9 +115,4 @@ export function createChatIndex() {
     },
     clear() { scans.clear(); reverse.clear(); },
   };
-}
-
-export function inside(root: string, absolute: string): boolean {
-  const relative = path.relative(root, absolute);
-  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith("../"));
 }

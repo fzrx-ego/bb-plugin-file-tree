@@ -2,7 +2,7 @@ import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { TreeEntry } from "../contract";
 import { shouldSkip, sortEntries } from "./ignore";
-import { resolveRealUnderRoot } from "./paths";
+import { canonicalRelative, resolveRealUnderRoot } from "./paths";
 
 export async function statHostPath(
   rootPath: string,
@@ -25,6 +25,7 @@ export async function listHostDirectory(
   showSkipped: boolean,
 ): Promise<{ entries: TreeEntry[] }> {
   const absolute = await resolveRealUnderRoot(rootPath, relativePath);
+  relativePath = canonicalRelative(relativePath, path);
   const dirents = await readdir(absolute, { withFileTypes: true });
   const entries: TreeEntry[] = [];
   for (const dirent of dirents) {

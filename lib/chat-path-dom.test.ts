@@ -54,3 +54,44 @@ test("file links with prose labels reveal their href with or without BB's glyph"
     }
   }
 });
+
+test("the chat scanner submits Windows shapes and URL line hints, and leaves semantic links alone", async () => {
+  const dom = new JSDOM('<body><div class="group/message"></div></body>', { url: "http://localhost" });
+  const globals = ["window", "document", "Node", "Element", "HTMLElement", "HTMLAnchorElement", "MutationObserver", "AbortController"];
+  const previous = new Map(globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: (dom.window as any)[key] });
+  const controller = new dom.window.AbortController();
+  try {
+    const message = document.querySelector(".group\\/message") ?? document.querySelector("div")!;
+    const paths = ["C:\\repo\\src\\app.ts", "C:/repo/src/app.ts", "src\\app.ts"];
+    for (const text of [...paths, "ordinary words", "a+b"]) {
+      const code = document.createElement("code");
+      code.textContent = text;
+      message.append(code);
+    }
+    for (const href of ["file:///C:/repo/Read%23L4.md#L2-L5", "file://Server/Share/app.ts", "bb-file://workspace/src/app.ts"]) {
+      const anchor = document.createElement("a");
+      anchor.setAttribute("href", href);
+      anchor.textContent = "Document";
+      message.append(anchor);
+    }
+    let receive!: (value: import("../chat-search-contract").ChatCandidate[]) => void;
+    const batch = new Promise<import("../chat-search-contract").ChatCandidate[]>((resolve) => { receive = resolve; });
+    mountChatPathButtons(controller.signal as AbortSignal, "win-dom-links", chatTransport(async (candidates) => {
+      receive(candidates);
+      return candidates.map(() => ({ status: "missing", targets: [] }));
+    }), () => {}, () => {});
+    const candidates = await batch;
+    assert.deepEqual(candidates, [
+      ...paths.map((text) => ({ text })),
+      { text: "Document", href: "C:/repo/Read#L4.md", hrefLocation: { kind: "range", startLine: 2, endLine: 5 } },
+      { text: "Document", href: "\\\\Server\\Share\\app.ts", hrefLocation: null },
+    ]);
+  } finally {
+    controller.abort(); dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as any)[key];
+    }
+  }
+});

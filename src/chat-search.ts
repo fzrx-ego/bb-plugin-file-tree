@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { homeRelative, slashPath, windowsAbsolute } from "../lib/path-syntax";
 import type { WorkspaceResult } from "../contract";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { CHAT_BATCH, CHAT_TARGETS, CHAT_TTL, splitLocation, type ChatAnswer, type ChatConfirmation, type ChatCandidate, type ChatLocation, type ChatTarget, type HostChatInput, type HostChatOutput } from "../chat-search-contract";
-import { resolveUnderRoot } from "./paths";
+import { canonicalRelative, configuredPath, inside, isAbsolute, relativeInput, resolveUnderRoot, rootName, rootRules } from "./paths";
 import { registerRoot, resolveRoot } from "./roots";
 import { workspaceForThread } from "./workspace";
-import { createChatIndex, foldName, inside, rootKey, type ChatRoot } from "./chat-index";
+import { createChatIndex, foldName, rootKey, type ChatRoot } from "./chat-index";
 import { readyNameMatches, readyDirSnap, invalidateNameIndex } from "./name-index";
 
 export const CHAT_BUDGET = {
@@ -43,7 +44,7 @@ function workspaceIdentity(result: WorkspaceResult, threadId: string, settingsGe
     : [threadId, settingsGeneration, result.reason]);
 }
 
-const candidateKey = ({ text, href }: ChatCandidate) => JSON.stringify([text, href]);
+const candidateKey = ({ text, href, hrefLocation }: ChatCandidate) => JSON.stringify([text, href, hrefLocation]);
 const scopeId = (root: ChatRoot) => createHash("sha256").update(rootKey(root)).digest("base64url");
 const requestKey = (r: Request) => JSON.stringify([r.threadId, r.clientId, r.requestId]);
 
@@ -53,12 +54,11 @@ function answer(status: ChatAnswer["status"], targets: ChatTarget[] = []): ChatA
 
 
 function spellings(root: ChatRoot, file: string): string[] {
-  if (file.split(/[\\/]/u).includes("..") || file.includes("\0")) return [];
-  if (path.isAbsolute(file)) return inside(root.rootPath, file) ? [path.relative(root.rootPath, file)] : [];
-  if (file.startsWith("~")) return [];
-  const normalized = path.normalize(file).replace(/\/$/u, "");
-  if (normalized === ".") return [""];
-  const prefix = path.basename(root.rootPath);
+  const normalized = relativeInput(root.rootPath, file);
+  if (normalized === null) return [];
+  const rules = rootRules(root.rootPath);
+  if (normalized === "" || isAbsolute(file, rules)) return [normalized];
+  const prefix = rules.basename(root.rootPath);
   if (normalized === prefix) return ["", normalized];
   return normalized.startsWith(`${prefix}/`) ? [normalized.slice(prefix.length + 1), normalized] : [normalized];
 }
@@ -67,9 +67,14 @@ function target(root: ChatRoot, relativePath: string, isDirectory: boolean, loca
   return { ...root, rootId: registerRoot(root.hostId, root.rootPath), relativePath, isDirectory, location };
 }
 
+function samePath(root: string, a: string, b: string) {
+  const rules = rootRules(root);
+  return isAbsolute(a, rules) && isAbsolute(b, rules) && rules.relative(a, b) === "";
+}
+
 function addTarget(targets: ChatTarget[], found: ChatTarget) {
-  const absolute = path.resolve(found.rootPath, found.relativePath);
-  const duplicate = targets.findIndex((other) => other.hostId === found.hostId && path.resolve(other.rootPath, other.relativePath) === absolute);
+  const absolute = resolveUnderRoot(found.rootPath, found.relativePath);
+  const duplicate = targets.findIndex((other) => other.hostId === found.hostId && samePath(other.rootPath, resolveUnderRoot(other.rootPath, other.relativePath), absolute));
   if (duplicate !== -1) {
     if (found.rootPath.length > targets[duplicate]!.rootPath.length) targets[duplicate] = found;
     return;
@@ -192,6 +197,8 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
     }
 
     async function verify(root: ChatRoot, relative: string, location: ChatLocation): Promise<ChatTarget | null | Failure> {
+      try { relative = canonicalRelative(relative, rootRules(root.rootPath)); }
+      catch { return null; }
       const response = await host(root, { kind: "stat", rootPath: root.rootPath, relativePath: relative });
       if (typeof response === "string") return response;
       if (response.kind !== "stat") return response.kind === "expired" ? "expired" : "error";
@@ -242,7 +249,7 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
           for (let source = project === start.project ? start.source : 0; source < candidate.sources.length; source++) {
             if (++examined > 256 || roots.size >= CHAT_BUDGET.catalogRoots - 1) return { project, source };
             const { hostId, path: rootPath } = candidate.sources[source]!;
-            if (!path.isAbsolute(rootPath) || rootPath.length > 4096) continue;
+            if (!isAbsolute(rootPath) || rootPath.length > 4096) continue;
             const root = { hostId, rootPath, label: candidate.name };
             roots.set(rootKey(root), root);
           }
@@ -271,7 +278,7 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
         let partial = false;
         let local: string | null = null;
         const add = (root: ChatRoot) => {
-          if (path.isAbsolute(root.rootPath) && root.rootPath.length <= 4096) roots.set(rootKey(root), root);
+          if (isAbsolute(root.rootPath) && root.rootPath.length <= 4096) roots.set(rootKey(root), root);
         };
         try {
           if (!reserveMetadata()) throw new Error("Metadata budget");
@@ -287,17 +294,20 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
             const lines = raw.split(/\r?\n/u);
             partial ||= lines.length > 8;
             for (const line of lines) {
-              let folder = line.trim();
-              if (folder === "~" || folder.startsWith("~/")) {
-                const response = await host({ hostId: configHost, rootPath: "/", label: "" }, { kind: "home" });
+              const value = line.trim();
+              const owner = here?.rootPath;
+              let home: string | undefined;
+              if (homeRelative(value, owner === undefined || rootRules(owner) === path.win32) !== null) {
+                const response = await host({ hostId: configHost, rootPath: owner ?? "/", label: "" }, { kind: "home" });
                 if (typeof response === "string" || response.kind !== "home") {
                   error = true;
                   continue;
                 }
-                folder = path.resolve(response.path, folder.slice(2));
+                home = response.path;
               }
-              if (!path.isAbsolute(folder) || folder.length > 4096) continue;
-              const root = { hostId: configHost, rootPath: path.normalize(folder), label: path.basename(folder) || folder };
+              const folder = configuredPath(value, owner, home);
+              if (!folder || folder.length > 4096) continue;
+              const root = { hostId: configHost, rootPath: folder, label: rootName(folder) };
               if (configured.length < 8) add(root);
               configured.push(root);
             }
@@ -366,7 +376,8 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
 
       async function one(candidate: ChatCandidate): Promise<ChatAnswer> {
         const { file: written, location } = splitLocation(candidate.text);
-        const supplied = candidate.href === undefined ? null : splitLocation(candidate.href);
+        const supplied = candidate.href === undefined ? null : candidate.hrefLocation === undefined
+          ? splitLocation(candidate.href) : { file: candidate.href, location: candidate.hrefLocation };
         const locationHint = supplied?.location ?? location;
         const targets: ChatTarget[] = [];
         const manualAll = selection?.scope === "all";
@@ -384,11 +395,11 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
         };
         let file = written;
         if (file.split(/[\\/]/u).includes("..") || file.includes("\0")) return answer("missing");
-        if (file.startsWith("~/") && here) {
+        if (here && homeRelative(file, rootRules(here.rootPath) === path.win32) !== null) {
           const home = await host(here, { kind: "home" });
           if (typeof home === "string") return answer(home);
           if (home.kind !== "home") return answer("error");
-          file = path.join(home.path, file.slice(2));
+          file = configuredPath(file, here.rootPath, home.path) ?? file;
         }
 
         const check = async (root: ChatRoot, relative: string) => {
@@ -405,18 +416,21 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
           }
         };
 
+        const linked = (found: ChatTarget) => supplied && !found.isDirectory
+          ? windowsAbsolute(supplied.file) ? { ...answer("found", [found]), repair: true } : answer("native", [found])
+          : answer("found", [found]);
         let repairable = false;
         if (!scoped && supplied) {
           const relative = here && spellings(here, supplied.file)[0];
           if (here && typeof relative === "string") {
             const direct = await verify(here, relative, locationHint);
             if (typeof direct === "string") return answer(direct);
-            if (direct) return answer(direct.isDirectory ? "found" : "native", [direct]);
-            repairable = !path.isAbsolute(written) && (written.includes("/") || /\.[\p{L}\p{N}]{1,12}$/u.test(written));
+            if (direct) return linked(direct);
+            repairable = !isAbsolute(written) && (slashPath(written, here !== null && rootRules(here.rootPath) === path.win32).includes("/") || /\.[\p{L}\p{N}]{1,12}$/u.test(written));
             if (!repairable) return answer("missing");
           } else file = supplied.file;
         }
-        if (!scoped && here && !path.isAbsolute(file)) {
+        if (!scoped && here && !isAbsolute(file)) {
           const scan = index.get(here);
           for (const relative of spellings(here, file)) {
             const first = relative.split("/")[0];
@@ -425,14 +439,14 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
           }
           if (targets.length) return { ...answer("found", targets), repair: repairable && targets.length === 1 };
         }
-        if (!scoped && path.isAbsolute(file)) {
+        if (!scoped && isAbsolute(file)) {
           if (here) for (const relative of spellings(here, file)) await check(here, relative);
-          if (targets.length) return answer(supplied && !targets[0].isDirectory ? "native" : "found", targets);
-          const hinted = file.split("/").find((part) => /^thr_[a-z0-9]+$/u.test(part));
+          if (targets.length) return linked(targets[0]!);
+          const hinted = slashPath(file, windowsAbsolute(file)).split("/").find((part) => /^thr_[a-z0-9]+$/u.test(part));
           const storage = await storageRoot(hinted ?? request.threadId);
           const relative = storage && spellings(storage, file)[0];
           if (storage && typeof relative === "string") await check(storage, relative);
-          if (targets.length) return answer(supplied && !targets[0].isDirectory ? "native" : "found", targets);
+          if (targets.length) return linked(targets[0]!);
           if (hinted) return answer(failure ?? (storage ? "missing" : "unavailable"));
         }
         if (file.split(/[\\/]/u).includes("..") || file.includes("\0")) return answer("missing");
@@ -457,16 +471,15 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
           if (roots.length !== 1) return answer("expired");
         }
         const possible = roots.filter((root) => spellings(root, file).length !== 0);
-        const normalized = path.normalize(file);
-        const parts = normalized.split("/").filter(Boolean);
-        const last = parts.at(-1);
-        const suffixSearch = last !== undefined;
         const ranked = new Set<string>();
-        if (parts[0]) for (const key of index.first(parts[0]) ?? []) ranked.add(key);
-        if (!selection && !path.isAbsolute(file)) {
+        if (!isAbsolute(file)) {
           for (const root of possible) {
+            const parts = spellings(root, file).at(-1)?.split("/") ?? [];
+            const first = parts[0];
+            const last = parts.at(-1);
+            if (first && index.first(first)?.has(rootKey(root))) ranked.add(rootKey(root));
             const scan = index.get(root);
-            if (scan && last && scan.names.has(foldName(last))) ranked.add(rootKey(root));
+            if (!selection && scan && last && scan.names.has(foldName(last))) ranked.add(rootKey(root));
           }
         }
 
@@ -479,10 +492,13 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
           const key = rootKey(root);
           job.dependencies.set(key, root);
           const variants = spellings(root, file);
-          const rootRelative = path.isAbsolute(file);
+          const rootRelative = isAbsolute(file, rootRules(root.rootPath));
+          const parts = (rootRelative ? "" : variants.at(-1) ?? "").split("/").filter(Boolean);
+          const last = parts.at(-1);
+          const suffixSearch = last !== undefined;
           let scan = index.get(root);
 
-          if (!rootRelative && suffixSearch && !selection && catalog.local === root.hostId) {
+          if (!rootRelative && suffixSearch && !selection && catalog.local === root.hostId && rootRules(root.rootPath) === path) {
             for (const match of readyNameMatches(root.rootPath, last!)) {
               const segments = match.split("/");
               const tail = segments.slice(-parts.length);
@@ -494,7 +510,7 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
             if (!selection && !take("roots")) { incomplete = true; return; }
             scan ??= index.get(root, true);
           }
-          if (!rootRelative && scan && !scan.firstReady && catalog.local === root.hostId) {
+          if (!rootRelative && scan && !scan.firstReady && catalog.local === root.hostId && rootRules(root.rootPath) === path) {
             const ready = readyDirSnap(root.rootPath);
             if (ready?.allNames && ready.allNames.length <= 32) index.seedFirst(scan, ready.allNames, ready.checkedAt);
           }
@@ -524,7 +540,7 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
             const first = variant.split("/")[0];
             if (!rootRelative && first && scan?.firstReady && !index.first(first)?.has(key)) continue;
             if (!rootRelative && first && scan && !scan.firstReady && !index.first(first)?.has(key)) { incomplete = true; continue; }
-            if (!supplied || !here || rootKey(here) !== key || path.resolve(root.rootPath, variant) !== supplied.file) {
+            if (!supplied || !here || rootKey(here) !== key || !samePath(root.rootPath, resolveUnderRoot(root.rootPath, variant), supplied.file)) {
               await check(root, variant);
             }
           }
@@ -535,7 +551,7 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
               Number(foldName(b) === foldName(parts[0] ?? "")) - Number(foldName(a) === foldName(parts[0] ?? "")));
             for (const child of children) {
               if (signal.aborted || limits.variants <= 0) { pendingVariant = true; break; }
-              const nested = { ...root, rootPath: path.join(root.rootPath, child) };
+              const nested = { ...root, rootPath: resolveUnderRoot(root.rootPath, child) };
               const known = scan.directChildren.get(child);
               for (const relative of spellings(nested, file)) {
                 const first = relative.split("/")[0];
@@ -582,10 +598,9 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
           return result;
         }
         if (!targets.length) return { ...answer("missing"), scopes: scopes(scoped ? roots : catalog.roots) };
-        return {
-          ...answer(supplied && supplied.file === path.resolve(targets[0].rootPath, targets[0].relativePath) && !targets[0].isDirectory ? "native" : "found", targets),
-          repair: repairable,
-        };
+        const first = targets[0]!;
+        if (supplied && samePath(first.rootPath, supplied.file, resolveUnderRoot(first.rootPath, first.relativePath))) return linked(first);
+        return { ...answer("found", targets), repair: repairable };
       }
 
       const answers: ChatAnswer[] = [];
@@ -644,21 +659,26 @@ export function createChatSearch(bb: BbPluginApi, readRoots: () => Promise<strin
     },
     release,
     changed(root: { hostId: string; rootPath: string }, paths: readonly string[], exact = true) {
-      const absolute = paths.length === 0 ? [root.rootPath] : paths.map((relative) => path.resolve(root.rootPath, relative));
+      const rules = rootRules(root.rootPath);
+      const absolute = paths.length === 0 ? [root.rootPath] : paths.flatMap((relative) => {
+        try { return [resolveUnderRoot(root.rootPath, relative, rules)]; }
+        catch { return []; }
+      });
       for (const changed of absolute) {
         index.invalidate(root.hostId, changed);
-        invalidateNameIndex(changed);
-        const changedName = foldName(path.basename(changed));
+        if (rules === path) invalidateNameIndex(changed);
+        const changedName = foldName(rules.basename(changed));
         for (const job of jobs.values()) {
           const dependent = [...job.dependencies.values()].some((candidate) => candidate.hostId === root.hostId &&
             (inside(candidate.rootPath, changed) || inside(changed, candidate.rootPath)));
           if (!dependent) continue;
           if (job.confirming) {
-            const target = path.resolve(job.confirming.rootPath, job.confirming.relativePath);
+            const target = resolveUnderRoot(job.confirming.rootPath, job.confirming.relativePath);
             if (inside(changed, target) || target === changed) job.controller.abort();
           } else if (!exact || paths.length === 0 || paths.includes("") || job.candidates.some((candidate) =>
-            [candidate.text, candidate.href ?? ""].some((text) =>
-              splitLocation(text).file.split("/").some((part) => foldName(part) === changedName)))) job.controller.abort();
+            [splitLocation(candidate.text).file, candidate.hrefLocation === undefined
+              ? splitLocation(candidate.href ?? "").file : candidate.href ?? ""].some((file) =>
+              slashPath(file, rules === path.win32).split("/").some((part) => foldName(part) === changedName)))) job.controller.abort();
         }
       }
     },

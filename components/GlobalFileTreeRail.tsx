@@ -1,3 +1,4 @@
+import { windowsAbsolute } from "@/lib/path-syntax";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBbContext, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
@@ -145,6 +146,7 @@ export function GlobalFileTreeRail() {
   }, [rpc, threadId, projectId, pinnedThreadId, selectedId, refreshCount, values?.treeRoot]);
 
   const chosen = choices.find((choice) => choice.id === selectedId);
+  const sizesUnavailable = chosen !== undefined && windowsAbsolute(chosen.workspace.rootPath);
   const railOpen = ready && open;
   const showArtifacts = threadId !== null && hasArtifactsPanel && view === "artifacts";
   useLayoutEffect(() => {
@@ -191,8 +193,9 @@ export function GlobalFileTreeRail() {
       <button
         type="button"
         aria-label="Размеры папок"
-        aria-pressed={showFolderSizes}
-        title={showFolderSizes ? "Размеры папок включены" : "Размеры папок выключены"}
+        aria-pressed={showFolderSizes && !sizesUnavailable}
+        disabled={sizesUnavailable}
+        title={sizesUnavailable ? "На Windows размеры папок недоступны" : showFolderSizes ? "Размеры папок включены" : "Размеры папок выключены"}
         onClick={toggleFolderSizes}
       >
         <Icon name="Ruler" aria-hidden="true" />

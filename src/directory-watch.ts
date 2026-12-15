@@ -1,3 +1,4 @@
+import { slashPath } from "../lib/path-syntax";
 import { watch, type FSWatcher } from "node:fs";
 import { stat } from "node:fs/promises";
 import { resolveRealUnderRoot } from "./paths";
@@ -125,7 +126,7 @@ export function createDirectoryWatchManager(
         const watcher = watch(info.absolute, { recursive: false }, (event, filename) => {
           if (event !== "rename") return; // Content writes do not change tree entries.
           // Only the changed branch can have been renamed/replaced.
-          const changed = filename === null ? relativePath : [relativePath, filename.toString()].filter(Boolean).join("/");
+          const changed = filename === null ? relativePath : [relativePath, slashPath(filename.toString(), process.platform === "win32")].filter(Boolean).join("/");
           if (filename === null || changed.length > 4096 || session.changed.size >= 256) session.uncertain = true;
           else session.changed.add(changed);
           mark(input.watchId, relativePath);

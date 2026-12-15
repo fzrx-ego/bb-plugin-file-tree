@@ -11,7 +11,8 @@ import type { PathProbe } from "./src/reveal";
 import { createBlankMarkdown } from "./src/blank-markdown";
 import { deleteFile } from "./src/delete-file";
 import { invalidateListings, listDir } from "./src/listing";
-import { copyFileToClipboard, openWithDefaultApp, revealInFinder } from "./src/os-actions";
+import type { OsAction } from "./src/os-actions";
+import { canonicalRelative, rootRules } from "./src/paths";
 import { resolveRoot } from "./src/roots";
 import {
   makeSearchRootsGetter,
@@ -29,11 +30,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
   const probe: PathProbe = (hostId, rootPath, relativePath) =>
     host.call("statPath", { rootPath, relativePath }, { hostId });
-  const onThisComputer = async (rootId: string): Promise<boolean> => {
+  const readHome = async (hostId: string, signal?: AbortSignal) => {
+    const result = await host.call("inspectChatPath", { kind: "home" }, { hostId, signal, timeoutMs: 650 });
+    return result.kind === "home" ? result.path : undefined;
+  };
+  const desktopAction = async (action: OsAction, { rootId, relativePath }: { rootId: string; relativePath: string }) => {
     const root = resolveRoot(rootId);
     if (root === undefined) throw new Error("File tree root expired. Choose the folder again.");
     const config = await bb.sdk.system.config();
-    return root.hostId === config.primaryHostId;
+    if (root.hostId !== config.primaryHostId) return { ok: false as const, message: "This file is on another computer." };
+    return host.call("desktopAction", { action, rootPath: root.rootPath, relativePath }, { hostId: root.hostId });
   };
 
   const settings = bb.settings.define({
@@ -85,10 +91,19 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const offWatch = host.experimental_onSignal("directoriesChanged", ({ hostId, payload }) => {
     const root = resolveRoot(payload.rootId);
     if (!root || root.hostId !== hostId) return;
-    chat.changed(root, payload.changedPaths ?? payload.relativePaths, payload.changedPaths !== undefined);
-    invalidateListings(payload.rootId);
-    bb.realtime.publish("directoriesChanged", payload);
-    bb.realtime.publish("chatPathsChanged", { ...root, relativePaths: payload.changedPaths ?? payload.relativePaths, exact: payload.changedPaths !== undefined });
+    const rules = rootRules(root.rootPath);
+    const canonical = (paths: string[]) => paths.flatMap((value) => {
+      try { return [canonicalRelative(value, rules)]; }
+      catch { return []; }
+    });
+    const relativePaths = canonical(payload.relativePaths);
+    const changedPaths = payload.changedPaths && canonical(payload.changedPaths);
+    const exact = changedPaths !== undefined && changedPaths.length > 0 && changedPaths.length === payload.changedPaths?.length;
+    const changed = exact ? changedPaths : relativePaths;
+    chat.changed(root, changed, exact);
+    invalidateListings(payload.rootId, relativePaths);
+    bb.realtime.publish("directoriesChanged", { watchId: payload.watchId, rootId: payload.rootId, relativePaths });
+    bb.realtime.publish("chatPathsChanged", { ...root, relativePaths: changed, exact });
   });
   bb.onDispose(offWatch);
   settings.onChange((next, previous) => {
@@ -115,7 +130,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const getSearchRoots = makeSearchRootsGetter(async () => {
     const values = await settings.get();
     return typeof values.searchRoots === "string" ? values.searchRoots : undefined;
-  });
+  }, readHome);
 
   const getTreeRoot = async (): Promise<string | undefined> => {
     const values = await settings.get();
@@ -123,7 +138,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return root === "" ? undefined : root;
   };
 
-  const readChatChanges = createChatChangesReader(bb, getTreeRoot);
+  const readChatChanges = createChatChangesReader(bb);
   bb.rpc.register(folderSizesContract, {
     folderSizes: async ({ rootId, demandId, paths }) => {
       const root = resolveRoot(rootId);
@@ -149,24 +164,25 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     statPath: async ({ rootId, relativePath }) => {
       const root = resolveRoot(rootId);
       if (!root) throw new Error("File tree root expired. Choose the folder again.");
-      return probe(root.hostId, root.rootPath, relativePath);
+      return probe(root.hostId, root.rootPath, canonicalRelative(relativePath, rootRules(root.rootPath)));
     },
     syncDirectoryWatch: async (input) => {
       const root = resolveRoot(input.rootId);
       if (!root) throw new Error("File tree root expired. Choose the folder again.");
-      return host.call("syncDirectoryWatch", { ...input, rootPath: root.rootPath }, { hostId: root.hostId });
+      const relativePaths = input.relativePaths.map((path) => canonicalRelative(path, rootRules(root.rootPath)));
+      return host.call("syncDirectoryWatch", { ...input, relativePaths, rootPath: root.rootPath }, { hostId: root.hostId });
     },
     listRootChoices: async (input) => ({
-      choices: await listRootChoices(bb, input, await getTreeRoot()),
+      choices: await listRootChoices(bb, input, await getTreeRoot(), readHome),
     }),
-    resolveInRoot: (input) => resolveInRoot(bb, input, getSearchRoots, probe),
+    resolveInRoot: (input) => resolveInRoot(bb, input, getSearchRoots, probe, readHome),
     searchFilesInRoot: (input) => searchFilesInRoot(bb, input, getSearchRoots),
     workspaceForThread: async ({ threadId }) =>
-      workspaceForThread(bb, threadId, await getTreeRoot()),
+      workspaceForThread(bb, threadId, await getTreeRoot(), undefined, readHome),
     workspaceForProject: async ({ projectId }) =>
-      workspaceForProject(bb, projectId, await getTreeRoot()),
+      workspaceForProject(bb, projectId, await getTreeRoot(), readHome),
     resolveInWorkspace: async (input) => {
-      const result = await resolveInWorkspace(bb, input, getSearchRoots, probe);
+      const result = await resolveInWorkspace(bb, input, getSearchRoots, probe, readHome);
       bb.log.info(
         `reveal ${JSON.stringify(input.path)} -> ${
           result.ok ? `${result.relativePath} (root ${result.root?.rootName ?? "thread"})` : result.message
@@ -185,9 +201,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       );
       return result;
     },
-    listChatFolderPreview: async ({ rootId, relativePath, showSkipped }) => {
+    listChatFolderPreview: async ({ rootId, relativePath: raw, showSkipped }) => {
       const root = resolveRoot(rootId);
       if (!root) return { entries: [] };
+      const relativePath = canonicalRelative(raw, rootRules(root.rootPath));
       const page = await host.call("inspectChatPath", {
         kind: "directory", rootPath: root.rootPath, relativePath, oneShot: true,
       }, { hostId: root.hostId, timeoutMs: 650 });
@@ -198,18 +215,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     },
     listDir: (input) => listDir(input, ({ hostId, ...request }) =>
       host.call("listDirectory", request, { hostId })),
-    revealInFinder: async (input) => {
-      if (!await onThisComputer(input.rootId)) return { ok: false, message: "This file is on another computer." };
-      return revealInFinder(input);
-    },
-    openWithDefaultApp: async (input) => {
-      if (!await onThisComputer(input.rootId)) return { ok: false, message: "This file is on another computer." };
-      return openWithDefaultApp(input);
-    },
-    copyFileToClipboard: async (input) => {
-      if (!await onThisComputer(input.rootId)) return { ok: false, message: "This file is on another computer." };
-      return copyFileToClipboard(input);
-    },
+    revealInFinder: (input) => desktopAction("reveal", input),
+    openWithDefaultApp: (input) => desktopAction("open", input),
+    copyFileToClipboard: (input) => desktopAction("copy", input),
     createBlankMarkdown: async (input) => {
       const result = await createBlankMarkdown(bb, input);
       if (result.ok) edited(input.rootId, result.relativePath);
@@ -217,7 +225,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     },
     deleteFile: async (input) => {
       const result = await deleteFile(bb, input);
-      if (result.ok) edited(input.rootId, input.relativePath);
+      if (result.ok) edited(input.rootId, result.relativePath);
       return result;
     },
   });

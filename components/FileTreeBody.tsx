@@ -1,3 +1,4 @@
+import { joinTreePath, windowsAbsolute } from "@/lib/path-syntax";
 import { folderColorFor } from "@/lib/folder-colors";
 import { folderSizeLabel } from "@/lib/folder-size-format";
 import { useFolderSizes } from "@/hooks/useFolderSizes";
@@ -26,8 +27,7 @@ import type { useWorkspaceTree } from "@/hooks/useWorkspaceTree";
 type TreeModel = ReturnType<typeof useWorkspaceTree>;
 
 function absolutePathOf(workspace: Workspace, relativePath: string): string {
-  const root = workspace.rootPath.replace(/\/+$/u, "");
-  return relativePath === "" ? root : `${root}/${relativePath}`;
+  return joinTreePath(workspace.rootPath, relativePath);
 }
 
 /** Folder a new file should land in: the row itself if it is a folder, else its parent. */
@@ -149,8 +149,7 @@ function TreeRow({
     if (!opened) toast.error("Open a thread or New Thread page to preview files.");
   };
 
-  // Same as a double-click in Finder / Explorer: the OS picks the app by file
-  // type. A file on another computer falls back to bb's external opener.
+  // Use the desktop handler for local files and BB's external opener for remote files.
   const openExternal = () => {
     void rpc
       .call("openWithDefaultApp", { rootId: workspace.rootId, relativePath: entry.relativePath })
@@ -450,6 +449,9 @@ export function FileTreeBody({ tree, enabled, showFolderSizes }: {
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
+      {showFolderSizes && windowsAbsolute(workspace.rootPath) && (
+        <p className="px-2 text-[11px] text-muted-foreground">На Windows размеры папок недоступны</p>
+      )}
       {tree.showChangesPanel && (
         <ChangesPanel tree={tree} workspace={workspace} threadId={threadId} enabled={enabled} />
       )}

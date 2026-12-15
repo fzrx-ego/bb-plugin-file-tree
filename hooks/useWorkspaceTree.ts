@@ -24,6 +24,8 @@ export interface Revealed {
   isDirectory: boolean;
 }
 
+type LoadReason = "load" | "changed" | "refresh";
+
 type DirState =
   | { status: "loading" }
   | { status: "ready"; entries: TreeEntry[]; preview?: boolean }
@@ -70,7 +72,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   const stateEpoch = useRef(0);
   if (stateKeyRef.current !== stateKey) stateEpoch.current += 1;
   stateKeyRef.current = stateKey;
-  const inFlight = useRef(new Map<string, { epoch: number; dirty: boolean; promise: Promise<void> }>());
+  const inFlight = useRef(new Map<string, { epoch: number; reason: LoadReason; queued?: LoadReason; promise: Promise<void> }>());
   const revealRef = useRef(visibleReveal);
   revealRef.current = visibleReveal;
   const revealValidation = useRef<{
@@ -107,31 +109,32 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   }, [activeRootId, dirs, folderPreview, visibleReveal]);
 
   const loadDir = useCallback(
-    (workspace: Workspace, relativePath: string, background = false): Promise<void> => {
+    (workspace: Workspace, relativePath: string, reason: LoadReason = "load", background = false): Promise<void> => {
       const scope = `${workspace.rootId}\n${showSkipped}`;
       if (stateKeyRef.current !== scope) return Promise.resolve();
-    if (background && revealRef.current?.rootId === workspace.rootId &&
-        chatRevealParents(revealRef.current).includes(relativePath) && dirsRef.current[relativePath]?.status !== "ready") return Promise.resolve();
+      if (background && revealRef.current?.rootId === workspace.rootId &&
+          chatRevealParents(revealRef.current).includes(relativePath) && dirsRef.current[relativePath]?.status !== "ready") return Promise.resolve();
       const epoch = stateEpoch.current;
       const loadKey = `${scope}\n${relativePath}`;
       const pending = inFlight.current.get(loadKey);
       if (pending?.epoch === epoch) {
-        pending.dirty = true;
+        if (reason === "changed") pending.queued ??= reason;
+        if (reason === "refresh" && pending.reason !== "refresh") pending.queued = reason;
         return pending.promise;
       }
-      const request = { epoch, dirty: false, promise: Promise.resolve() };
+      const request: { epoch: number; reason: LoadReason; queued?: LoadReason; promise: Promise<void> } = { epoch, reason, promise: Promise.resolve() };
       const isCurrent = () => stateKeyRef.current === scope && stateEpoch.current === epoch;
       inFlight.current.set(loadKey, request);
       request.promise = (async () => {
         let keepEntries = background;
         do {
-          request.dirty = false;
+          request.queued = undefined;
           setDirs((prev) => keepEntries && prev[relativePath]?.status === "ready"
             ? prev : { ...prev, [relativePath]: { status: "loading" } });
           keepEntries = true;
           try {
             const { entries } = await rpc.call("listDir", {
-              rootId: workspace.rootId, relativePath, showSkipped, fresh: true,
+              rootId: workspace.rootId, relativePath, showSkipped, fresh: request.reason === "refresh",
             });
             if (!isCurrent()) return;
             // Publish progress even if another filesystem event arrived during the call.
@@ -143,7 +146,8 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
               [relativePath]: { status: "error", message: cause instanceof Error ? cause.message : String(cause) },
             }));
           }
-        } while (request.dirty && isCurrent());
+          if (request.queued) request.reason = request.queued;
+        } while (request.queued && isCurrent());
       })().finally(() => {
         if (inFlight.current.get(loadKey) === request) inFlight.current.delete(loadKey);
       });
@@ -293,13 +297,13 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     return request.promise;
   }, [rpc]);
 
-  useLiveDirectories(activeRootId, visibleDirectories(expanded), enabled, (paths) => {
+  useLiveDirectories(activeRootId, visibleDirectories(expanded), enabled, (paths, reconcile) => {
     void revalidateReveal(paths);
     const current = activeRef.current;
     if (current === null) return;
     const visible = new Set(visibleDirectories(expanded));
     for (const path of paths) {
-      if (visible.has(path)) void loadDir(current, path, true);
+      if (visible.has(path)) void loadDir(current, path, reconcile ? "refresh" : "changed", true);
     }
   });
 
@@ -309,7 +313,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     const chain = ancestorChain(relativePath);
     const folders = chain.slice(0, -1);
     setExpanded((prev) => new Set([...prev, ...folders]));
-    await loadDir(workspace, folders[folders.length - 1] ?? "");
+    await loadDir(workspace, folders[folders.length - 1] ?? "", "changed");
     setSelected(relativePath);
   }, [loadDir]);
 
@@ -320,7 +324,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
       current?.rootId === workspace.rootId && current.relativePath === relativePath ? null : current,
     );
     const slash = relativePath.lastIndexOf("/");
-    await loadDir(workspace, slash === -1 ? "" : relativePath.slice(0, slash));
+    await loadDir(workspace, slash === -1 ? "" : relativePath.slice(0, slash), "changed");
     setSelected((current) => current === relativePath ? null : current);
   }, [loadDir]);
 
@@ -336,7 +340,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     }
     const current = activeRef.current;
     if (current === null) return;
-    for (const path of visibleDirectories(expanded)) void loadDir(current, path);
+    for (const path of visibleDirectories(expanded)) void loadDir(current, path, "refresh");
   }, [expanded, loadDir, rerooted]);
 
   const selectPath = useCallback((path: string | null) => {

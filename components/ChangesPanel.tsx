@@ -1,3 +1,4 @@
+import { joinTreePath } from "@/lib/path-syntax";
 import { useState } from "react";
 import type { Workspace } from "../contract";
 import { useChanges } from "@/hooks/useChanges";
@@ -60,7 +61,7 @@ export function ChangesPanel({ tree, workspace, threadId, enabled }: Props) {
         {git.entries.length === 0 && <p className="px-1 pt-1">В снимке Git папка чистая.</p>}
         {git.entries.slice(0, limit).map(entry => <button type="button" key={entry.relativePath}
           className="my-1 block w-full break-all rounded px-1 py-0.5 text-left hover:bg-state-hover"
-          onClick={() => void tree.reveal(`${workspace.rootPath.replace(/\/$/, "")}/${entry.relativePath}`)}>
+          onClick={() => void tree.reveal(joinTreePath(workspace.rootPath, entry.relativePath))}>
           <span className="block">{entry.originalPath ? `${entry.originalPath} → ` : ""}{entry.relativePath}</span>
           <span className="block text-[10px] text-muted-foreground">{gitDescription(entry.index, entry.worktree)}</span>
         </button>)}

@@ -9,7 +9,7 @@ export function useLiveDirectories(
   rootId: string,
   paths: string[],
   enabled: boolean,
-  onChange: (relativePaths: string[]) => void,
+  onChange: (relativePaths: string[], reconcile: boolean) => void,
 ) {
   const rpc = useRpc<typeof rpcContract>();
   const connection = useRealtimeConnectionState();
@@ -19,6 +19,8 @@ export function useLiveDirectories(
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const currentWatch = useRef<{ id: string; sync: () => void } | null>(null);
+  const pathsRef = useRef(paths);
+  pathsRef.current = paths;
   const pathsKey = JSON.stringify(paths);
 
   useEffect(() => {
@@ -32,32 +34,36 @@ export function useLiveDirectories(
     if (!change.success || change.data.watchId !== currentWatch.current?.id || change.data.rootId !== rootId) return;
     // Re-arm any directory whose inode was replaced, then refresh affected rows.
     currentWatch.current.sync();
-    onChangeRef.current(change.data.relativePaths);
+    onChangeRef.current(change.data.relativePaths, false);
   });
 
   useEffect(() => {
     if (!enabled || !visible || !rootId || connection !== "connected") return;
-    const relativePaths: string[] = JSON.parse(pathsKey);
-    if (relativePaths.length === 0) return;
     const watchId = crypto.randomUUID();
     let stopped = false;
     let pending = false;
     let again = false;
     let reportedError = false;
     let refreshRequested = false;
+    let watched = new Set<string>();
     const sync = async (refresh = false) => {
       if (stopped) return;
       refreshRequested ||= refresh;
       if (pending) { again = true; return; }
       pending = true;
+      const relativePaths = pathsRef.current;
+      const refreshAll = refreshRequested;
+      refreshRequested = false;
       try {
         const result = await rpcRef.current.call("syncDirectoryWatch", { watchId, rootId, relativePaths });
         reportedError = false;
-        if (!stopped && (refreshRequested || result.reset)) {
-          refreshRequested = false;
-          onChangeRef.current(relativePaths);
+        if (!stopped) {
+          const reconcile = refreshAll || result.reset ? relativePaths : relativePaths.filter((path) => !watched.has(path));
+          watched = new Set(relativePaths);
+          if (reconcile.length) onChangeRef.current(reconcile, true);
         }
       } catch (cause) {
+        refreshRequested ||= refreshAll;
         if (!stopped && !reportedError) {
           reportedError = true;
           toast.error(`File tree auto-refresh: ${cause instanceof Error ? cause.message : String(cause)}`);
@@ -74,7 +80,6 @@ export function useLiveDirectories(
       }
     };
     currentWatch.current = { id: watchId, sync: () => { void sync(); } };
-    void sync(true); // Catch changes between the first listing and watch installation.
     const renewal = setInterval(() => { void sync(); }, 30_000);
     const focus = () => { void sync(true); };
     window.addEventListener("focus", focus);
@@ -85,5 +90,7 @@ export function useLiveDirectories(
       window.removeEventListener("focus", focus);
       if (!pending) void rpcRef.current.call("syncDirectoryWatch", { watchId, rootId, relativePaths: [] }).catch(console.error);
     };
-  }, [connection, enabled, pathsKey, rootId, visible]);
+  }, [connection, enabled, rootId, visible]);
+
+  useEffect(() => { currentWatch.current?.sync(); }, [connection, enabled, pathsKey, rootId, visible]);
 }

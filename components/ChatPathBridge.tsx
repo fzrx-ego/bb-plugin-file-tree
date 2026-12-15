@@ -1,3 +1,4 @@
+import { joinTreePath } from "@/lib/path-syntax";
 import { useEffect, useRef, useState } from "react";
 import { useBbContext, useBbNavigate, useRealtime, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
@@ -86,7 +87,7 @@ export function ChatPathBridge({ threadId }: { threadId: string }) {
       (file) => {
         const navigation = runtime.current.navigate;
         const opened = openFileTarget(navigation, {
-          target: { kind: "host", hostId: file.hostId, path: `${file.rootPath.replace(/\/$/u, "")}/${file.relativePath}` },
+          target: { kind: "host", hostId: file.hostId, path: joinTreePath(file.rootPath, file.relativePath) },
           location: file.location,
         });
         if (!opened) toast.error(previewFailureMessage(navigation, threadId));

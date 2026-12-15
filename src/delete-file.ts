@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { resolveUnderRoot, toRelativePath } from "./paths";
+import { canonicalRelative, resolveUnderRoot, rootRules } from "./paths";
 import { resolveRoot } from "./roots";
 
 export type DeleteFileInput = {
@@ -19,10 +19,6 @@ export async function deleteFile(
   bb: BbPluginApi,
   input: DeleteFileInput,
 ): Promise<DeleteFileResult> {
-  if (input.relativePath === "") {
-    return { ok: false, message: "The workspace root cannot be deleted." };
-  }
-
   const root = resolveRoot(input.rootId);
   if (root === undefined) {
     return {
@@ -32,8 +28,11 @@ export async function deleteFile(
   }
 
   let absolute: string;
+  let relativePath: string;
   try {
-    absolute = resolveUnderRoot(root.rootPath, input.relativePath);
+    relativePath = canonicalRelative(input.relativePath, rootRules(root.rootPath));
+    if (relativePath === "") return { ok: false, message: "The workspace root cannot be deleted." };
+    absolute = resolveUnderRoot(root.rootPath, relativePath);
   } catch (cause) {
     return {
       ok: false,
@@ -41,9 +40,9 @@ export async function deleteFile(
     };
   }
 
-  const slash = input.relativePath.lastIndexOf("/");
-  const parentRelative = slash === -1 ? "" : input.relativePath.slice(0, slash);
-  const name = slash === -1 ? input.relativePath : input.relativePath.slice(slash + 1);
+  const slash = relativePath.lastIndexOf("/");
+  const parentRelative = slash === -1 ? "" : relativePath.slice(0, slash);
+  const name = slash === -1 ? relativePath : relativePath.slice(slash + 1);
 
   let listing;
   try {
@@ -80,5 +79,5 @@ export async function deleteFile(
     };
   }
 
-  return { ok: true, relativePath: toRelativePath(root.rootPath, absolute) };
+  return { ok: true, relativePath };
 }

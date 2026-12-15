@@ -1,5 +1,6 @@
 import type { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Workspace } from "../contract";
+import { joinTreePath } from "./path-syntax";
 import { supersedeReveal } from "./reveal-bus";
 
 type Navigate = ReturnType<typeof useBbNavigate>;
@@ -46,8 +47,7 @@ export function openWorkspaceFile(
   report: (message: string) => void = () => undefined,
   via: "preview" | "external" = "preview",
 ): boolean {
-  const root = workspace.rootPath.replace(/\/+$/u, "");
-  const absolutePath = relativePath === "" ? root : `${root}/${relativePath}`;
+  const absolutePath = joinTreePath(workspace.rootPath, relativePath);
   const environmentId = workspace.environmentId;
   if (environmentId !== null && environmentId !== "") {
     return openFileTarget(navigate, {
@@ -99,8 +99,7 @@ export function openStandardPreview(
   relativePath: string,
   report: (message: string) => void = () => undefined,
 ): boolean {
-  const root = workspace.rootPath.replace(/\/+$/u, "");
-  const paths = [relativePath, `${root}/${relativePath}`];
+  const paths = [relativePath, joinTreePath(workspace.rootPath, relativePath)];
   try {
     globalThis.localStorage?.setItem(PREVIEW_ONCE_KEY, JSON.stringify({ paths, ts: Date.now() }));
   } catch {

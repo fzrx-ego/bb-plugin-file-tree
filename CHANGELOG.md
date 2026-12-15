@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.22 · 2026-12-15
+
+- Resolve Windows drive paths, UNC paths, file URLs, and chat changes on the file's owning host; keep relative paths consistent across the tree and search index.
+- Run Explorer, clipboard, and default-app actions on the owning machine with literal PowerShell path arguments. Keep BB's external opener for remote files.
+- Coalesce repeated directory reads and retain fresh results during filesystem event bursts.
+- Validate with 125 automated tests and synthetic Win32 hosts on macOS. Native Windows desktop behavior remains unverified.
+
 ## 0.19.21 · 2026-12-15
 
 - Bound background chat path searches with reusable directory snapshots, host-side pages, cancellation, and per-thread budgets.

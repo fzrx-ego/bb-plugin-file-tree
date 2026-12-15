@@ -62,14 +62,22 @@ test("an invalidated in-flight listing cannot refill the cache", async () => {
     release = resolve;
   });
   const input = { rootId, relativePath: "", showSkipped: true };
-  const old = listDir(input, async () => pending);
-  invalidateListings(rootId);
+  let reads = 0;
+  const read = async () => ++reads === 1 ? pending : ({ entries: [
+    { name: "new.md", relativePath: "new.md", kind: "file" as const },
+  ] });
+  const old = listDir(input, read);
+  await Promise.resolve();
+  for (let n = 0; n < 20; n++) invalidateListings(rootId);
+  const contenders = Array.from({ length: 20 }, () => listDir({ ...input, fresh: true }, read));
+  assert.equal(reads, 1);
   release({ entries: [{ name: "old.md", relativePath: "old.md", kind: "file" }] });
-  await old;
-  const fresh = await listDir(input, async () => ({ entries: [
-    { name: "new.md", relativePath: "new.md", kind: "file" },
-  ] }));
-  assert.deepEqual(fresh.entries.map((entry) => entry.name), ["new.md"]);
+  assert.equal((await old).entries[0]?.name, "old.md");
+  const results = await Promise.all(contenders);
+  for (const result of results) assert.deepEqual(result.entries.map((entry) => entry.name), ["new.md"]);
+  assert.equal(reads, 2);
+  assert.equal((await listDir(input, read)).entries[0]?.name, "new.md");
+  assert.equal(reads, 2);
 });
 
 

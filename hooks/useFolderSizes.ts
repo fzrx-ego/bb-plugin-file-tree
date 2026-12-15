@@ -1,3 +1,4 @@
+import { windowsAbsolute } from "@/lib/path-syntax";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { FolderSizes, folderSizesContract } from "../contract";
@@ -27,6 +28,7 @@ export function useFolderSizes(tree: Tree, enabled: boolean): FolderSizes["sizes
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
   const rootId = tree.active?.rootId;
+  enabled &&= tree.active !== null && !windowsAbsolute(tree.active.rootPath);
   const pathsKey = useMemo(
     () => enabled ? visibleFolderPaths(tree.dirs, tree.expanded).join("\0") : "",
     [enabled, tree.dirs, tree.expanded],

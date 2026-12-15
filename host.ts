@@ -1,3 +1,4 @@
+import { runOsAction } from "./src/os-actions";
 import { createChatHost } from "./src/chat-host";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { hostContract, hostSignals } from "./host-contract";
@@ -40,6 +41,7 @@ export default experimental_defineHostEntry({
       const reset = await manager.update(input, () => context.experimental_retainWorker());
       return { ok: true as const, reset };
     },
+    desktopAction: ({ action, rootPath, relativePath }, context) => runOsAction(action, rootPath, relativePath, context.signal),
     statPath: ({ rootPath, relativePath }) => statHostPath(rootPath, relativePath),
     listDirectory: ({ rootPath, relativePath, showSkipped }) =>
       listHostDirectory(rootPath, relativePath, showSkipped),

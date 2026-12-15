@@ -1,58 +1,72 @@
 import type { TreeEntry } from "../contract";
-import { resolveUnderRoot } from "./paths";
+import { canonicalRelative, resolveUnderRoot, rootRules } from "./paths";
 import { resolveRoot } from "./roots";
 
-/** Short cache avoids repeated host calls while the panel remounts. */
 const LIST_TTL_MS = 8_000;
 const MAX_CACHED_DIRECTORIES = 500;
-const listCache = new Map<string, { at: number; entries: TreeEntry[] }>();
-let generation = 0;
+type Listing = { entries: TreeEntry[] };
+type Pending = { invalidated: boolean; result: Promise<Listing> };
+const listCache = new Map<string, { at: number; listing: Listing }>();
+const pending = new Map<string, Pending>();
 
 export type HostDirectoryCall = (input: {
   hostId: string;
   rootPath: string;
   relativePath: string;
   showSkipped: boolean;
-}) => Promise<{ entries: TreeEntry[] }>;
+}) => Promise<Listing>;
 
-export function invalidateListings(rootId?: string): void {
-  generation += 1;
-  if (rootId === undefined) {
-    listCache.clear();
-    return;
-  }
-  const prefix = `${rootId}\n`;
+export function invalidateListings(rootId?: string, directories?: readonly string[]): void {
+  const matches = (key: string) => {
+    if (rootId === undefined) return true;
+    const [id, directory] = JSON.parse(key) as [string, string];
+    return id === rootId && (!directories || directories.includes(directory));
+  };
   for (const key of listCache.keys()) {
-    if (key.startsWith(prefix)) listCache.delete(key);
+    if (matches(key)) listCache.delete(key);
+  }
+  for (const [key, request] of pending) {
+    if (matches(key)) request.invalidated = true;
   }
 }
 
 export async function listDir(
   input: { rootId: string; relativePath: string; showSkipped: boolean; fresh?: boolean },
   callHost: HostDirectoryCall,
-): Promise<{ entries: TreeEntry[] }> {
+): Promise<Listing> {
   const root = resolveRoot(input.rootId);
-  if (root === undefined) {
-    throw new Error("This file tree panel is out of date — reopen it and try again.");
+  if (root === undefined) throw new Error("This file tree panel is out of date — reopen it and try again.");
+  const { hostId, rootPath } = root;
+  const relativePath = canonicalRelative(input.relativePath, rootRules(rootPath));
+  resolveUnderRoot(rootPath, relativePath);
+  const key = JSON.stringify([input.rootId, relativePath, input.showSkipped]);
+  const running = pending.get(key);
+  if (running) {
+    if (!running.invalidated) return running.result;
+    await running.result.catch(() => undefined);
+    return listDir(input, callHost);
   }
-  resolveUnderRoot(root.rootPath, input.relativePath);
-  const cacheKey = `${input.rootId}\n${input.relativePath}\n${input.showSkipped}`;
-  const cached = listCache.get(cacheKey);
-  if (!input.fresh && cached !== undefined && Date.now() - cached.at < LIST_TTL_MS) {
-    listCache.delete(cacheKey);
-    listCache.set(cacheKey, cached);
-    return { entries: cached.entries };
+  const cached = listCache.get(key);
+  listCache.delete(key);
+  if (!input.fresh && cached && Date.now() - cached.at < LIST_TTL_MS) {
+    listCache.set(key, cached);
+    return cached.listing;
   }
-  listCache.delete(cacheKey);
-  const requestGeneration = generation;
-  const result = await callHost({ ...root, relativePath: input.relativePath, showSkipped: input.showSkipped });
-  if (requestGeneration === generation) {
-    listCache.set(cacheKey, { at: Date.now(), entries: result.entries });
-    while (listCache.size > MAX_CACHED_DIRECTORIES) {
-      const oldest = listCache.keys().next().value;
-      if (oldest === undefined) break;
-      listCache.delete(oldest);
+
+  const request: Pending = { invalidated: false, result: Promise.resolve().then(read) };
+  pending.set(key, request);
+  return request.result;
+
+  async function read(): Promise<Listing> {
+    try {
+      const listing = await callHost({ hostId, rootPath, relativePath, showSkipped: input.showSkipped });
+      if (!request.invalidated) {
+        listCache.set(key, { at: Date.now(), listing });
+        if (listCache.size > MAX_CACHED_DIRECTORIES) listCache.delete(listCache.keys().next().value!);
+      }
+      return listing;
+    } finally {
+      pending.delete(key);
     }
   }
-  return result;
 }

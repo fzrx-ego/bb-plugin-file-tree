@@ -23,6 +23,17 @@ export const hostContract = defineRpcContract({
     input: directoryChangeSchema.extend({ rootPath: z.string().min(1) }),
     output: z.object({ ok: z.literal(true), reset: z.boolean() }),
   },
+  desktopAction: {
+    input: z.object({
+      action: z.enum(["reveal", "open", "copy"]),
+      rootPath: z.string().min(1),
+      relativePath: z.string(),
+    }).strict(),
+    output: z.discriminatedUnion("ok", [
+      z.object({ ok: z.literal(true) }),
+      z.object({ ok: z.literal(false), message: z.string() }),
+    ]),
+  },
   statPath: {
     input: z.object({ rootPath: z.string().min(1), relativePath: z.string() }).strict(),
     output: z.object({ isDirectory: z.boolean() }).strict().nullable(),

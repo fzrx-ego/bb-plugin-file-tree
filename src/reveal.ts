@@ -1,4 +1,3 @@
-import { homedir } from "node:os";
 import path from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { SKIP_DIR_NAMES } from "../contract";
@@ -9,9 +8,10 @@ import type {
   Workspace,
 } from "../contract";
 import { findByName, searchByQuery } from "./name-index";
-import { toRelativePath } from "./paths";
+import { isAbsolute, relativeInput, resolveUnderRoot, rootName, rootRules } from "./paths";
+import { homeRelative, windowsAbsolute } from "../lib/path-syntax";
 import { registerRoot, resolveRoot } from "./roots";
-import { workspaceForThread } from "./workspace";
+import { configuredRoot, workspaceForThread, type ReadHostHome } from "./workspace";
 
 const localHostIds = new WeakMap<BbPluginApi, Promise<string | null>>();
 
@@ -29,7 +29,7 @@ async function localIndexRoots(bb: BbPluginApi, roots: RevealRoot[]): Promise<Re
     localHostIds.set(bb, known);
   }
   const primaryHostId = await known;
-  return roots.filter((root) => root.hostId === primaryHostId);
+  return roots.filter((root) => root.hostId === primaryHostId && rootRules(root.rootPath) === path);
 }
 
 /**
@@ -91,27 +91,6 @@ function hasFileExtension(text: string): boolean {
   return /\.[\p{L}\p{N}]{1,12}$/u.test(text);
 }
 
-function expandHome(text: string): string {
-  if (text === "~") return homedir();
-  if (text.startsWith("~/")) return path.join(homedir(), text.slice(2));
-  return text;
-}
-
-/**
- * The raw string as a path relative to the workspace root, or null when it
- * points outside it.
- */
-function toWorkspaceRelative(rootPath: string, raw: string): string | null {
-  const trimmed = expandHome(raw.trim()).replace(/\/+$/u, "");
-  if (trimmed === "") return null;
-  if (!path.isAbsolute(trimmed)) return trimmed.split(path.sep).join("/");
-  try {
-    return toRelativePath(rootPath, trimmed);
-  } catch {
-    return null;
-  }
-}
-
 /** Search excludes common build folders; an explicit path may still reveal them. */
 function isHidden(relativePath: string): boolean {
   return relativePath
@@ -132,8 +111,9 @@ async function statUnderRoot(
 }
 
 /** The path as written, and with the workspace folder's name stripped. */
-function spellings(rootPath: string, relativePath: string): string[] {
-  const leading = `${path.basename(rootPath)}/`;
+function spellings(rootPath: string, relativePath: string, raw: string): string[] {
+  if (isAbsolute(raw.trim())) return [relativePath];
+  const leading = `${rootName(rootPath)}/`;
   return relativePath.startsWith(leading)
     ? [relativePath, relativePath.slice(leading.length)]
     : [relativePath];
@@ -160,7 +140,7 @@ async function searchByName(
   relativePath: string,
 ): Promise<Resolved | null> {
   if (relativePath.includes("/")) return null;
-  const name = path.basename(relativePath);
+  const name = relativePath;
   if (name === "" || !hasFileExtension(name)) return null;
   if (workspace.environmentId === null) return null;
   let response;
@@ -177,13 +157,13 @@ async function searchByName(
   }
   // Only an exact name match is safe to act on; a fuzzy near-miss would send
   // the tree somewhere the message never mentioned.
-  const hit = response.paths.find(
-    (entry) =>
-      entry.name === name && !isHidden(entry.path.split(path.sep).join("/")),
-  );
+  const hit = response.paths.flatMap((entry) => {
+    const relative = relativeInput(workspace.rootPath, entry.path);
+    return entry.name === name && relative && !isHidden(relative) ? [{ ...entry, relative }] : [];
+  })[0];
   if (hit === undefined) return null;
   return {
-    relativePath: hit.path.split(path.sep).join("/"),
+    relativePath: hit.relative,
     isDirectory: hit.kind === "directory",
     exact: false,
     ancestor: false,
@@ -196,33 +176,39 @@ export async function resolveOne(
   raw: string,
   probe: PathProbe,
 ): Promise<Resolved | null> {
-  const relativePath = toWorkspaceRelative(workspace.rootPath, raw);
+  const relativePath = relativeInput(workspace.rootPath, raw.trim());
   if (relativePath === null) return null;
 
   const root = workspace.rootPath;
-  for (const spelling of spellings(root, relativePath)) {
+  for (const spelling of spellings(root, relativePath, raw)) {
     const exact = await statUnderRoot(probe, workspace.hostId, root, spelling);
     if (exact !== null) return exact;
   }
-  for (const spelling of spellings(root, relativePath)) {
+  for (const spelling of spellings(root, relativePath, raw)) {
     const ancestor = await nearestAncestor(probe, workspace.hostId, root, spelling);
     if (ancestor !== null) return ancestor;
   }
   return searchByName(bb, workspace, relativePath);
 }
 
+async function expandUserPath(workspace: Workspace, raw: string, readHome?: ReadHostHome) {
+  const value = raw.trim();
+  if (homeRelative(value, windowsAbsolute(workspace.rootPath)) === null) return raw;
+  return await configuredRoot(value, workspace.hostId, readHome, workspace.rootPath) ?? raw;
+}
+
 /** Storage locations come from BB on their owning host, never from client paths. */
 function makeThreadStorageResolver(bb: BbPluginApi, threadId: string, probe: PathProbe) {
   let location: Promise<{ hostId: string; storageRootPath: string } | null> | undefined;
   return async (raw: string) => {
-    if (!path.isAbsolute(expandHome(raw.trim()))) return null;
+    if (!isAbsolute(raw.trim())) return null;
     location ??= bb.sdk.threads.storageLocation({ threadId }).catch((cause: unknown) => {
       bb.log.warn(`Cannot locate thread files: ${cause instanceof Error ? cause.message : String(cause)}`);
       return null;
     });
     const storage = await location;
     if (storage === null) return null;
-    const relativePath = toWorkspaceRelative(storage.storageRootPath, raw);
+    const relativePath = relativeInput(storage.storageRootPath, raw.trim());
     if (relativePath === null) return null;
     const target = await statUnderRoot(probe, storage.hostId, storage.storageRootPath, relativePath);
     if (target === null) return null;
@@ -241,6 +227,7 @@ export async function resolveInWorkspace(
   input: { threadId: string; path: string },
   getSearchRoots: SearchRootsGetter,
   probe: PathProbe,
+  readHome?: ReadHostHome,
 ): Promise<RevealResult> {
   probe = resilientProbe(bb, probe);
   const result = await workspaceForThread(bb, input.threadId);
@@ -251,6 +238,7 @@ export async function resolveInWorkspace(
     return { ok: false, message: `No workspace for this thread (${result.reason})` };
   }
   const workspace = result.workspace;
+  input = { ...input, path: await expandUserPath(workspace, input.path, readHome) };
 
   const resolved = await resolveOne(bb, workspace, input.path, probe);
   if (resolved !== null && !resolved.ancestor) {
@@ -299,6 +287,7 @@ export async function resolveInRoot(
   input: { rootId: string; path: string },
   getSearchRoots: SearchRootsGetter,
   probe: PathProbe,
+  readHome?: ReadHostHome,
 ): Promise<RevealResult> {
   probe = resilientProbe(bb, probe);
   const root = resolveRoot(input.rootId);
@@ -307,15 +296,16 @@ export async function resolveInRoot(
     environmentId: null,
     hostId: root.hostId,
     rootPath: root.rootPath,
-    rootName: path.basename(root.rootPath) || root.rootPath,
+    rootName: rootName(root.rootPath),
     rootId: input.rootId,
   };
+  input = { ...input, path: await expandUserPath(workspace, input.path, readHome) };
   const here = await resolveOne(bb, workspace, input.path, probe);
   if (here !== null && !here.ancestor) {
     return { ok: true, relativePath: here.relativePath, isDirectory: here.isDirectory, root: null };
   }
   // An absolute path names one specific folder; check it before fuzzy name matches.
-  if (path.isAbsolute(expandHome(input.path))) {
+  if (isAbsolute(input.path.trim())) {
     const exactElsewhere = await findOutsideWorkspace(bb, root.rootPath, root.hostId, input.path, getSearchRoots, probe);
     if (exactElsewhere !== null && !exactElsewhere.ancestor) {
       return { ok: true, relativePath: exactElsewhere.relativePath, isDirectory: exactElsewhere.isDirectory, root: exactElsewhere.root };
@@ -325,7 +315,7 @@ export async function resolveInRoot(
     { hostId: root.hostId, rootPath: root.rootPath, rootName: workspace.rootName, rootId: input.rootId },
     ...(await candidateRoots(bb, root.rootPath, root.hostId, getSearchRoots)),
   ];
-  const named = input.path.includes("/") ? null : await findByName(await localIndexRoots(bb, roots), input.path);
+  const named = input.path.includes("/") || isAbsolute(input.path) ? null : await findByName(await localIndexRoots(bb, roots), input.path);
   if (named !== null) {
     const verified = await probe(named.root.hostId, named.root.rootPath, named.relativePath);
     if (verified !== null) {
@@ -404,7 +394,7 @@ export async function searchFilesInRoot(
   const here: RevealRoot = {
     hostId: root.hostId,
     rootPath: root.rootPath,
-    rootName: path.basename(root.rootPath) || root.rootPath,
+    rootName: rootName(root.rootPath),
     rootId: input.rootId,
   };
   const roots = [here, ...(await candidateRoots(bb, root.rootPath, root.hostId, getSearchRoots))];
@@ -457,7 +447,7 @@ async function candidateRoots(
   const seen = new Set<string>([`${fallbackHostId}\n${currentRoot}`]);
   const add = (rootPath: string, rootName: string, hostId: string): void => {
     const key = `${hostId}\n${rootPath}`;
-    if (rootPath === "" || seen.has(key)) return;
+    if (!isAbsolute(rootPath) || seen.has(key)) return;
     seen.add(key);
     // Looking through a large configured folder must not evict the pinned
     // tree's root. Allocate a registry id only when this candidate is used.
@@ -475,8 +465,8 @@ async function candidateRoots(
     /* project list is a bonus, not a requirement */
   }
 
-  for (const configured of await getSearchRoots()) {
-    add(configured, path.basename(configured), fallbackHostId);
+  for (const configured of await getSearchRoots(fallbackHostId, currentRoot)) {
+    add(configured, rootName(configured), fallbackHostId);
     let entries;
     try {
       entries = (await bb.sdk.hosts.directory({ hostId: fallbackHostId, path: configured })).entries;
@@ -486,7 +476,7 @@ async function candidateRoots(
     for (const entry of entries) {
       if (entry.kind !== "directory" || entry.name.startsWith(".")) continue;
       if (SKIP_DIR_NAMES.has(entry.name)) continue;
-      add(path.join(configured, entry.name), entry.name, fallbackHostId);
+      add(resolveUnderRoot(configured, entry.name), entry.name, fallbackHostId);
     }
   }
   rootsCache.set(cacheKey, { at: Date.now(), roots });
@@ -494,28 +484,19 @@ async function candidateRoots(
 }
 
 /** Supplied by the server, which owns the settings handle. */
-export type SearchRootsGetter = () => Promise<string[]>;
-
-function normaliseRoots(raw: string): string[] {
-  return raw
-    .split(/\r?\n/)
-    .map((line) => expandHome(line.trim()))
-    .filter((line) => line !== "");
-}
+export type SearchRootsGetter = (hostId: string, owner: string) => Promise<string[]>;
 
 export function makeSearchRootsGetter(
   read: () => Promise<string | undefined>,
+  readHome?: ReadHostHome,
 ): SearchRootsGetter {
-  return async () => {
-    try {
-      const configured = await read();
-      if (typeof configured === "string" && configured.trim() !== "") {
-        return normaliseRoots(configured);
-      }
-    } catch {
-      /* fall back to the default */
-    }
-    return normaliseRoots("~/Documents");
+  return async (hostId, owner) => {
+    const raw = (await read().catch(() => undefined))?.trim() || "~/Documents";
+    let home: Promise<string | undefined> | undefined;
+    const getHome = () => home ??= Promise.resolve(readHome?.(hostId)).catch(() => undefined);
+    const folders = await Promise.all(raw.split(/\r?\n/u).map((line) =>
+      configuredRoot(line.trim(), hostId, getHome, owner)));
+    return folders.filter((folder): folder is string => folder !== null);
   };
 }
 
@@ -543,16 +524,16 @@ async function findOutsideWorkspace(
   const candidates = await candidateRoots(bb, currentRoot, fallbackHostId, getSearchRoots);
   // An absolute link should show its nearest configured folder, rather than
   // opening a broad storage root with thousands of unrelated threads.
-  const roots = path.isAbsolute(expandHome(raw.trim()))
+  const roots = isAbsolute(raw.trim())
     ? [...candidates].sort((a, b) => b.rootPath.length - a.rootPath.length)
     : candidates;
 
   // Exact matches everywhere before any nearest-ancestor guess, so a real hit
   // in a later root always beats an approximate one in an earlier root.
   for (const root of roots) {
-    const relativePath = toWorkspaceRelative(root.rootPath, raw);
+    const relativePath = relativeInput(root.rootPath, raw.trim());
     if (relativePath === null) continue;
-    for (const spelling of spellings(root.rootPath, relativePath)) {
+    for (const spelling of spellings(root.rootPath, relativePath, raw)) {
       const exact = await statUnderRoot(probe, root.hostId, root.rootPath, spelling);
       if (exact !== null) {
         return {
@@ -564,16 +545,16 @@ async function findOutsideWorkspace(
       }
     }
   }
-  const named = await findByName(await localIndexRoots(bb, roots), raw);
+  const named = isAbsolute(raw.trim()) ? null : await findByName(await localIndexRoots(bb, roots), raw);
   if (named !== null) {
     const verified = await probe(named.root.hostId, named.root.rootPath, named.relativePath);
     if (verified !== null) return { ...named, isDirectory: verified.isDirectory, ancestor: false };
   }
 
   for (const root of roots) {
-    const relativePath = toWorkspaceRelative(root.rootPath, raw);
+    const relativePath = relativeInput(root.rootPath, raw.trim());
     if (relativePath === null) continue;
-    for (const spelling of spellings(root.rootPath, relativePath)) {
+    for (const spelling of spellings(root.rootPath, relativePath, raw)) {
       const ancestor = await nearestAncestor(probe, root.hostId, root.rootPath, spelling);
       if (ancestor !== null) {
         return {
