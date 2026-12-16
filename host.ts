@@ -2,7 +2,7 @@ import { runOsAction } from "./src/os-actions";
 import { createChatHost } from "./src/chat-host";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { hostContract, hostSignals } from "./host-contract";
-import { listHostDirectory, statHostPath } from "./src/host-listing";
+import { listHostDirectory, matchLinkTarget, resolveHostLink, statHostPath } from "./src/host-listing";
 
 import { createDirectoryWatchManager } from "./src/directory-watch";
 import { gitSnapshot } from "./src/git-status";
@@ -38,10 +38,12 @@ export default experimental_defineHostEntry({
         (change) => context.experimental_emitSignal("directoriesChanged", change),
         (cause) => console.error("File tree watch:", cause),
       );
-      const reset = await manager.update(input, () => context.experimental_retainWorker());
-      return { ok: true as const, reset };
+      const result = await manager.update(input, () => context.experimental_retainWorker());
+      return { ok: true as const, ...result };
     },
     desktopAction: ({ action, rootPath, relativePath }, context) => runOsAction(action, rootPath, relativePath, context.signal),
+    matchLinkTarget: ({ target, roots }) => matchLinkTarget(target, roots),
+    resolveLink: ({ rootPath, relativePath }) => resolveHostLink(rootPath, relativePath),
     statPath: ({ rootPath, relativePath }) => statHostPath(rootPath, relativePath),
     listDirectory: ({ rootPath, relativePath, showSkipped }) =>
       listHostDirectory(rootPath, relativePath, showSkipped),

@@ -29,7 +29,7 @@ type LoadReason = "load" | "changed" | "refresh";
 type DirState =
   | { status: "loading" }
   | { status: "ready"; entries: TreeEntry[]; preview?: boolean }
-  | { status: "error"; message: string };
+  | { status: "error"; message: string; blocked?: boolean };
 
 /** Tree state belongs to the pinned navigator root, not the current route. */
 export function useWorkspaceTree(root: Workspace | null, enabled = true) {
@@ -45,10 +45,11 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   const [selected, setSelected] = useState<string | null>(null);
   const [visibleReveal, setVisibleReveal] = useState<VisibleReveal | null>(null);
 
+  const beforeLink = useRef<{ expanded: ReadonlySet<string>; selected: string } | null>(null);
   const pinnedKey = root === null ? "" : `${root.hostId}\n${root.rootPath}`;
   const revealSequence = useRef(0);
-  const revealContext = useRef({ root, rpc, pinnedKey });
-  revealContext.current = { root, rpc, pinnedKey };
+  const revealContext = useRef({ root, rpc, pinnedKey, expanded });
+  revealContext.current = { root, rpc, pinnedKey, expanded };
   const previousRevealRoot = useRef(pinnedKey);
   useEffect(() => {
     if (previousRevealRoot.current !== "" && previousRevealRoot.current !== pinnedKey) supersedeReveal();
@@ -57,6 +58,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     return () => { revealSequence.current += 1; };
   }, [pinnedKey, enabled]);
   useEffect(() => {
+    beforeLink.current = null;
     setRerooted(null);
     setExpanded(new Set([""]));
     setSelected(null);
@@ -175,7 +177,7 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
   const reveal = useCallback(
     async (
       rawPath: string,
-      options?: { threadId?: string; generation?: number; resolved?: RevealRequest["resolved"] },
+      options?: { linkError?: (message: string) => void; threadId?: string; generation?: number; resolved?: RevealRequest["resolved"] },
     ): Promise<Revealed | null> => {
       const current = activeRef.current;
       if (current === null) return null;
@@ -186,17 +188,21 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
         startingKey === revealContext.current.pinnedKey && current.rootId === activeRef.current?.rootId;
       let resolved;
       try {
-        resolved = options?.resolved ?? (options?.threadId === undefined
+        resolved = options?.linkError
+          ? await rpc.call("resolveLink", { rootId: current.rootId, relativePath: rawPath })
+          : options?.resolved ?? (options?.threadId === undefined
           ? await rpc.call("resolveInRoot", { rootId: current.rootId, path: rawPath })
           : await rpc.call("resolveInWorkspace", { threadId: options.threadId, path: rawPath }));
       } catch (cause) {
         if (!isCurrent()) return null;
-        toast.error(cause instanceof Error ? cause.message : String(cause));
+        if (options?.linkError) options.linkError("Cannot open this link.");
+        else toast.error(cause instanceof Error ? cause.message : String(cause));
         return null;
       }
       if (!isCurrent()) return null;
       if (!resolved.ok) {
-        toast.error(resolved.message);
+        if (options?.linkError) options.linkError(resolved.message);
+        else toast.error(resolved.message);
         return null;
       }
 
@@ -221,10 +227,18 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
         landedIn = current;
       }
 
+      // Preview a verified file in its owning workspace without navigating away.
+      if (options?.linkError && !resolved.isDirectory) {
+        return { workspace: landedIn, relativePath: resolved.relativePath, isDirectory: false };
+      }
       const pinned = revealContext.current.root;
       const isPinned = pinned !== null && landedIn.hostId === pinned.hostId && landedIn.rootPath === pinned.rootPath;
+      if (options?.linkError && !isPinned && current.rootId === pinned?.rootId) {
+        beforeLink.current = { expanded: revealContext.current.expanded, selected: rawPath };
+      }
+      if (isPinned) beforeLink.current = null;
       setRerooted(isPinned ? null : landedIn);
-      setVisibleReveal({
+      setVisibleReveal(options?.linkError && !resolved.root ? null : {
         rootId: landedIn.rootId,
         relativePath: resolved.relativePath,
         isDirectory: resolved.isDirectory,
@@ -297,7 +311,17 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     return request.promise;
   }, [rpc]);
 
-  useLiveDirectories(activeRootId, visibleDirectories(expanded), enabled, (paths, reconcile) => {
+  useLiveDirectories(activeRootId, visibleDirectories(expanded), enabled, (blocked) => {
+    // A visible directory may turn into a link between listing and renewal.
+    // Forget its descendants too, so no renewal follows the obsolete branch.
+    setExpanded(prev => new Set([...prev].filter(path =>
+      !blocked.some(parent => parent === "" || path === parent || path.startsWith(parent + "/")))));
+    setDirs(prev => {
+      const next = { ...prev };
+      for (const path of blocked) next[path] = { status: "error", blocked: true, message: "Folder unavailable. Click to retry." };
+      return next;
+    });
+  }, (paths, reconcile) => {
     void revalidateReveal(paths);
     const current = activeRef.current;
     if (current === null) return;
@@ -334,12 +358,14 @@ export function useWorkspaceTree(root: Workspace | null, enabled = true) {
     setVisibleReveal(null);
     if (rerooted !== null) {
       setRerooted(null);
-      setExpanded(new Set([""]));
-      setSelected(null);
+      setExpanded(beforeLink.current?.expanded ?? new Set([""]));
+      setSelected(beforeLink.current?.selected ?? null);
+      beforeLink.current = null;
       return;
     }
     const current = activeRef.current;
     if (current === null) return;
+    if (!expanded.has("")) setExpanded(new Set([""]));
     for (const path of visibleDirectories(expanded)) void loadDir(current, path, "refresh");
   }, [expanded, loadDir, rerooted]);
 

@@ -1,7 +1,7 @@
 import { slashPath } from "../lib/path-syntax";
 import { watch, type FSWatcher } from "node:fs";
 import { stat } from "node:fs/promises";
-import { resolveRealUnderRoot } from "./paths";
+import { OutsideRootError, resolveRealUnderRoot } from "./paths";
 
 export const WATCH_LEASE_MS = 90_000;
 export const WATCH_BATCH_MS = 500;
@@ -90,25 +90,36 @@ export function createDirectoryWatchManager(
 
   const update = async (input: WatchRequest, retain: () => { dispose(): Promise<void> }) => {
     if (disposed) throw new Error("Directory watches disposed");
-    if (input.relativePaths.length === 0) { stop(input.watchId); return false; }
+    if (input.relativePaths.length === 0) { stop(input.watchId); return { reset: false, blocked: [] }; }
     const previous = sessions.get(input.watchId);
     if (previous && (previous.rootId !== input.rootId || previous.rootPath !== input.rootPath)) {
       throw new Error("A watch session cannot change its root");
     }
     if (!previous && sessions.size >= MAX_SESSIONS) throw new Error("Too many file tree windows");
+    const blocked: string[] = [];
     const wanted = new Map<string, { absolute: string; stamp: string; inode: string }>();
     for (const relativePath of new Set(input.relativePaths)) {
       try {
         const absolute = await resolveRealUnderRoot(input.rootPath, relativePath);
         const info = await stat(absolute);
+        if (!info.isDirectory()) { blocked.push(relativePath); continue; }
         wanted.set(relativePath, { absolute, stamp: `${info.ino}:${info.mtimeMs}:${info.ctimeMs}`, inode: `${info.dev}:${info.ino}` });
       } catch (cause) {
+        if (cause instanceof OutsideRootError || (cause instanceof Error && "code" in cause &&
+          (cause.code === "ELOOP" || cause.code === "EACCES" || cause.code === "EPERM"))) {
+          blocked.push(relativePath);
+          continue;
+        }
         if (!(cause instanceof Error && "code" in cause &&
           (cause.code === "ENOENT" || cause.code === "ENOTDIR"))) throw cause;
         // The parent remains watched and announces recreation of this directory.
       }
     }
     if (disposed) throw new Error("Directory watches disposed");
+    if (!wanted.size && blocked.length) {
+      stop(input.watchId);
+      return { reset: false, blocked };
+    }
     const usedElsewhere = [...sessions.values()].reduce((sum, s) => sum + (s === previous ? 0 : s.watchers.size), 0);
     if (usedElsewhere + wanted.size > MAX_WATCHES) throw new Error("Too many expanded file tree folders");
     const session: Session = previous ?? { rootId: input.rootId, rootPath: input.rootPath, watchers: new Map(), pending: new Set(), changed: new Set(), uncertain: false };
@@ -159,11 +170,11 @@ export function createDirectoryWatchManager(
       stop(input.watchId);
       throw cause;
     }
-    return previous === undefined;
+    return { reset: previous === undefined, blocked };
   };
 
   return {
-    update(input: WatchRequest, retain: () => { dispose(): Promise<void> }): Promise<boolean> {
+    update(input: WatchRequest, retain: () => { dispose(): Promise<void> }): Promise<{ reset: boolean; blocked: string[] }> {
       const result = queue.then(() => update(input, retain));
       queue = result.catch(() => {}); // Return the original rejection to the RPC caller.
       return result;

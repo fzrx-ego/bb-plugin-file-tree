@@ -100,7 +100,7 @@ test("abandoned sessions expire; renewals retain only requested folders", () => 
 test("path traversal and symlinks outside the trusted root are rejected without resources", () => fixture(async (root, manager) => {
   await symlink(os.tmpdir(), path.join(root, "outside"));
   await assert.rejects(manager.update(request(root, ["../"])), /escapes/);
-  await assert.rejects(manager.update(request(root, ["outside"])), /escapes/);
+  assert.deepEqual((await manager.update(request(root, ["outside"]))).blocked, ["outside"]);
   assert.deepEqual(manager.counts(), { sessions: 0, watches: 0 });
 }));
 
@@ -124,3 +124,17 @@ test("a rejected worker lease rolls back the watch session", async () => {
     assert.deepEqual(manager.counts(), { sessions: 0, watches: 0 });
   } finally { manager.dispose(); await rm(rootPath, { recursive: true, force: true }); }
 });
+
+test("an external link cannot interrupt sibling watches or retain a stale watcher", () => fixture(async (root, manager, events, errors) => {
+  await mkdir(path.join(root, "Docs"));
+  await mkdir(path.join(root, "alias"));
+  const mixed = request(root, ["", "alias", "Docs"]);
+  await manager.update(mixed);
+  await rm(path.join(root, "alias"), { recursive: true });
+  await symlink(os.tmpdir(), path.join(root, "alias"));
+  await manager.update(mixed);
+  assert.equal(manager.counts().watches, 2);
+  await writeFile(path.join(root, "Docs", "live.md"), "");
+  await until(() => events.some(e => e.relativePaths.includes("Docs")));
+  assert.deepEqual(errors, []);
+}));

@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { listHostDirectory } from "./host-listing";
+import { listHostDirectory, statHostPath } from "./host-listing";
 import { invalidateListings, listDir } from "./listing";
 import { registerRoot } from "./roots";
 
@@ -21,7 +21,7 @@ test("host listing shows immediate hidden children, symlinks, and .git when enab
 
     const shown = await listHostDirectory(rootPath, "", true);
     assert.deepEqual(shown.entries.map((entry) => entry.name), [".agents", ".claude", ".git", "Docs"]);
-    assert.equal(shown.entries.find((entry) => entry.name === ".agents")?.kind, "directory");
+    assert.equal(shown.entries.find((entry) => entry.name === ".agents")?.kind, "symlink");
     assert.equal(shown.entries.some((entry) => entry.name === "handoffs"), false);
 
     const handoffs = await listHostDirectory(rootPath, ".claude/handoffs", true);
@@ -89,4 +89,16 @@ test("explicit fresh listing sees a newly generated document inside the cache TT
     { name: "generated.md", relativePath: "generated.md", kind: "file" },
   ] }));
   assert.deepEqual(fresh.entries.map((e) => e.name), ["generated.md"]);
+});
+
+test("a revealed link that becomes cyclic disappears from revalidation without throwing", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "file-tree-cycle-"));
+  try {
+    await mkdir(path.join(root, "docs"));
+    await symlink("docs", path.join(root, "link"));
+    assert.deepEqual(await statHostPath(root, "link"), { isDirectory: true });
+    await rm(path.join(root, "link"));
+    await symlink("link", path.join(root, "link"));
+    assert.equal(await statHostPath(root, "link"), null);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

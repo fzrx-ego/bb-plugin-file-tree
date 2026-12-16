@@ -12,8 +12,8 @@ import { createBlankMarkdown } from "./src/blank-markdown";
 import { deleteFile } from "./src/delete-file";
 import { invalidateListings, listDir } from "./src/listing";
 import type { OsAction } from "./src/os-actions";
-import { canonicalRelative, rootRules } from "./src/paths";
-import { resolveRoot } from "./src/roots";
+import { canonicalRelative, rootName, rootRules } from "./src/paths";
+import { registerRoot, resolveRoot } from "./src/roots";
 import {
   makeSearchRootsGetter,
   resolveInRoot,
@@ -161,6 +161,29 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   });
 
   bb.rpc.register(rpcContract, {
+    resolveLink: async ({ rootId, relativePath: raw }) => {
+      const source = resolveRoot(rootId);
+      if (!source) throw new Error("File tree root expired. Choose the folder again.");
+      const { hostId, rootPath } = source;
+      const relativePath = canonicalRelative(raw, rootRules(rootPath));
+      const link = await host.call("resolveLink", { rootPath, relativePath }, { hostId, timeoutMs: 3000 });
+      if (link.kind === "unavailable") return { ok: false as const, message: link.message };
+      if (link.kind === "local") return { ok: true as const, relativePath: link.relativePath, isDirectory: link.isDirectory, root: null };
+
+      // Match only configured roots and project sources. No fuzzy search, directory
+      // enumeration, or registration of an arbitrary link target as a root.
+      const roots = new Set(await getSearchRoots(hostId, rootPath));
+      for (const project of await bb.sdk.projects.list({ includePersonal: true })) {
+        for (const item of project.sources) if (item.hostId === hostId) roots.add(item.path);
+      }
+      const hit = await host.call("matchLinkTarget", { target: link.target, roots: [...roots] }, { hostId, timeoutMs: 3000 });
+      if (hit && roots.has(hit.rootPath)) {
+        const { rootPath, relativePath, isDirectory } = hit;
+        return { ok: true as const, relativePath, isDirectory,
+          root: { hostId, rootPath, rootName: rootName(rootPath), rootId: registerRoot(hostId, rootPath) } };
+      }
+      return { ok: false as const, message: "Target outside project and search folders." };
+    },
     statPath: async ({ rootId, relativePath }) => {
       const root = resolveRoot(rootId);
       if (!root) throw new Error("File tree root expired. Choose the folder again.");

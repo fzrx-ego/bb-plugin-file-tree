@@ -21,7 +21,7 @@ export const hostContract = defineRpcContract({
   },
   syncDirectoryWatch: {
     input: directoryChangeSchema.extend({ rootPath: z.string().min(1) }),
-    output: z.object({ ok: z.literal(true), reset: z.boolean() }),
+    output: z.object({ ok: z.literal(true), reset: z.boolean(), blocked: z.array(z.string()).max(256) }),
   },
   desktopAction: {
     input: z.object({
@@ -32,6 +32,18 @@ export const hostContract = defineRpcContract({
     output: z.discriminatedUnion("ok", [
       z.object({ ok: z.literal(true) }),
       z.object({ ok: z.literal(false), message: z.string() }),
+    ]),
+  },
+  matchLinkTarget: {
+    input: z.object({ target: z.string().min(1), roots: z.array(z.string().min(1)) }).strict(),
+    output: z.object({ rootPath: z.string(), relativePath: z.string(), isDirectory: z.boolean() }).strict().nullable(),
+  },
+  resolveLink: {
+    input: z.object({ rootPath: z.string().min(1), relativePath: z.string().min(1).max(4096) }).strict(),
+    output: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("local"), relativePath: z.string(), isDirectory: z.boolean() }),
+      z.object({ kind: z.literal("external"), target: z.string() }),
+      z.object({ kind: z.literal("unavailable"), message: z.string() }),
     ]),
   },
   statPath: {

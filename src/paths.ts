@@ -69,10 +69,12 @@ export function resolveUnderRoot(root: string, relative: string, rules = rootRul
   return joined;
 }
 
+export class OutsideRootError extends Error {}
+
 /** Resolve symlinks and verify containment on the owning filesystem. */
 export async function resolveRealUnderRoot(root: string, relative: string): Promise<string> {
   const lexical = resolveUnderRoot(root, relative, path);
   const [realRoot, realTarget] = await Promise.all([realpath(root), realpath(lexical)]);
-  if (!inside(realRoot, realTarget, path)) throw new Error("path escapes the workspace");
+  if (!inside(realRoot, realTarget, path)) throw new OutsideRootError("path escapes the workspace");
   return realTarget;
 }

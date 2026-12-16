@@ -23,7 +23,7 @@ export const SKIP_FILE_NAMES = new Set([".DS_Store"]);
 export const treeEntrySchema = z.object({
   name: z.string(),
   relativePath: z.string(),
-  kind: z.enum(["file", "directory"]),
+  kind: z.enum(["file", "directory", "symlink"]),
 });
 export type TreeEntry = z.infer<typeof treeEntrySchema>;
 
@@ -167,7 +167,7 @@ export const rpcContract = defineRpcContract({
   },
   syncDirectoryWatch: {
     input: directoryChangeSchema,
-    output: z.object({ ok: z.literal(true), reset: z.boolean() }),
+    output: z.object({ ok: z.literal(true), reset: z.boolean(), blocked: z.array(z.string()).max(256) }),
   },
   listRootChoices: {
     input: z.object({
@@ -175,6 +175,10 @@ export const rpcContract = defineRpcContract({
       pinnedThreadId: z.string().min(1).nullable(),
     }).strict(),
     output: z.object({ choices: z.array(rootChoiceSchema) }),
+  },
+  resolveLink: {
+    input: z.object({ rootId: z.string().min(1), relativePath: z.string().min(1).max(4096) }).strict(),
+    output: revealResultSchema,
   },
   resolveInRoot: {
     input: z.object({ rootId: z.string().min(1), path: z.string().trim().min(1).max(4096) }).strict(),

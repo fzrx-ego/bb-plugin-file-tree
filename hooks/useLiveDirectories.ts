@@ -9,6 +9,7 @@ export function useLiveDirectories(
   rootId: string,
   paths: string[],
   enabled: boolean,
+  onBlocked: (paths: string[]) => void,
   onChange: (relativePaths: string[], reconcile: boolean) => void,
 ) {
   const rpc = useRpc<typeof rpcContract>();
@@ -16,6 +17,8 @@ export function useLiveDirectories(
   const [visible, setVisible] = useState(() => document.visibilityState !== "hidden");
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
+  const blockedRef = useRef(onBlocked);
+  blockedRef.current = onBlocked;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const currentWatch = useRef<{ id: string; sync: () => void } | null>(null);
@@ -58,8 +61,14 @@ export function useLiveDirectories(
         const result = await rpcRef.current.call("syncDirectoryWatch", { watchId, rootId, relativePaths });
         reportedError = false;
         if (!stopped) {
-          const reconcile = refreshAll || result.reset ? relativePaths : relativePaths.filter((path) => !watched.has(path));
-          watched = new Set(relativePaths);
+          if (again && JSON.stringify(relativePaths) !== JSON.stringify(pathsRef.current)) {
+            refreshRequested ||= refreshAll || result.reset;
+            return;
+          }
+          if (result.blocked.length) blockedRef.current(result.blocked);
+          const accepted = relativePaths.filter(path => !result.blocked.includes(path));
+          const reconcile = refreshAll || result.reset ? accepted : accepted.filter((path) => !watched.has(path));
+          watched = new Set(accepted);
           if (reconcile.length) onChangeRef.current(reconcile, true);
         }
       } catch (cause) {

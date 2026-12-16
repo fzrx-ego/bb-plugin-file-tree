@@ -3,7 +3,7 @@ import { folderColorFor } from "@/lib/folder-colors";
 import { folderSizeLabel } from "@/lib/folder-size-format";
 import { useFolderSizes } from "@/hooks/useFolderSizes";
 import type { FolderSizes } from "../contract";
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useBbContext, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { ChangesPanel } from "@/components/ChangesPanel";
@@ -102,14 +102,17 @@ function TreeRow({
   const overlayNavigate = useBbNavigate();
   const { threadId } = useBbContext();
   const rpc = useRpc<typeof rpcContract>();
-  const isDir = entry.kind === "directory";
+  const isLink = entry.kind === "symlink";
+  const [resolving, setResolving] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const isDir = entry.kind === "directory" || (isLink && tree.expanded.has(entry.relativePath));
   const measured = isDir && Object.hasOwn(folderSizes, entry.relativePath)
     ? folderSizes[entry.relativePath] : undefined;
   const size = measured && folderSizeLabel(measured);
   const folderColor = isDir ? folderColorFor(entry.relativePath, tree.folderColors) : undefined;
   const isOpen = isDir && tree.expanded.has(entry.relativePath);
   const isSelected = tree.selected === entry.relativePath;
-  const childState = isOpen ? tree.dirs[entry.relativePath] : undefined;
+  const childState = tree.dirs[entry.relativePath];
   const rowRef = useRef<HTMLButtonElement>(null);
 
   // A reveal can land far below the fold, so bring the row into view once it
@@ -119,8 +122,18 @@ function TreeRow({
     rowRef.current?.scrollIntoView({ block: "nearest" });
   }, [isSelected]);
 
-  const onActivate = () => {
+  const onActivate = async () => {
     tree.setSelected(entry.relativePath);
+    setLinkError(null);
+    if (isLink && !isOpen) {
+      setResolving(true);
+      const target = await tree.reveal(entry.relativePath, { linkError: setLinkError }).finally(() => setResolving(false));
+      if (target && !target.isDirectory &&
+          !openWorkspaceFile(surfaceNavigation(threadId), target.workspace, target.relativePath)) {
+        setLinkError(previewFailureMessage(surfaceNavigation(threadId), threadId));
+      }
+      return;
+    }
     if (isDir) {
       tree.toggleDir(entry.relativePath);
       return;
@@ -245,6 +258,7 @@ function TreeRow({
             ref={rowRef}
             type="button"
             onClick={onActivate}
+            disabled={resolving}
             title={entry.relativePath}
             className={cn(
               "flex w-full min-w-0 items-center gap-1 rounded-md py-0.5 pr-1 text-left text-xs leading-5",
@@ -260,14 +274,14 @@ function TreeRow({
             }}
           >
             <span className="flex size-3 shrink-0 items-center justify-center text-muted-foreground">
-              {isDir ? (
+              {isLink && !isOpen ? <span aria-label="Symbolic link">{resolving ? "…" : "↗"}</span> : isDir ? (
                 <Icon
                   name={isOpen ? "ChevronDown" : "ChevronRight"}
                   className="size-2.5"
                 />
               ) : null}
             </span>
-            {isDir ? (
+            {isLink && !isOpen ? null : isDir ? (
               <Icon
                 name={isOpen ? "FolderOpen" : "Folder"}
                 className="size-3 shrink-0 text-muted-foreground"
@@ -288,41 +302,43 @@ function TreeRow({
               {chatTargets.length === 1 ? "Add to chat" : `Add to ${targetLabel(target, activeThreadId)}`}
             </ContextMenuItem>
           ))}
-          {!isDir && isMarkdownFile(entry.name) ? (
-            <ContextMenuItem onSelect={openInPreview}>
+          {!isLink && <>
+            {!isDir && isMarkdownFile(entry.name) ? (
+              <ContextMenuItem onSelect={openInPreview}>
+                <Icon name="FileText" className="size-4" />
+                Open in preview
+              </ContextMenuItem>
+            ) : null}
+            {!isDir ? (
+              <ContextMenuItem onSelect={openExternal}>
+                <Icon name="FolderOpen" className="size-4" />
+                Open in default app
+              </ContextMenuItem>
+            ) : null}
+            <ContextMenuItem onSelect={createBlankMd}>
               <Icon name="FileText" className="size-4" />
-              Open in preview
+              Create blank .md
             </ContextMenuItem>
-          ) : null}
-          {!isDir ? (
-            <ContextMenuItem onSelect={openExternal}>
+            {!isDir ? (
+              <ContextMenuItem
+                className="text-destructive focus:text-destructive"
+                onSelect={deleteThisFile}
+              >
+                <Icon name="Trash2" className="size-4" />
+                Delete file
+              </ContextMenuItem>
+            ) : null}
+            <ContextMenuSeparator />
+            <ContextMenuItem onSelect={openInFileManager}>
               <Icon name="FolderOpen" className="size-4" />
-              Open in default app
+              {fileManagerLabel}
             </ContextMenuItem>
-          ) : null}
-          <ContextMenuItem onSelect={createBlankMd}>
-            <Icon name="FileText" className="size-4" />
-            Create blank .md
-          </ContextMenuItem>
-          {!isDir ? (
-            <ContextMenuItem
-              className="text-destructive focus:text-destructive"
-              onSelect={deleteThisFile}
-            >
-              <Icon name="Trash2" className="size-4" />
-              Delete file
+            <ContextMenuItem onSelect={copyFile}>
+              <Icon name="FileAttachment" className="size-4" />
+              Copy File
             </ContextMenuItem>
-          ) : null}
-          <ContextMenuSeparator />
-          <ContextMenuItem onSelect={openInFileManager}>
-            <Icon name="FolderOpen" className="size-4" />
-            {fileManagerLabel}
-          </ContextMenuItem>
-          <ContextMenuItem onSelect={copyFile}>
-            <Icon name="FileAttachment" className="size-4" />
-            Copy File
-          </ContextMenuItem>
-          <ContextMenuSeparator />
+            <ContextMenuSeparator />
+          </>}
           <ContextMenuItem
             onSelect={() => {
               void copyText(entry.relativePath, "Relative path copied");
@@ -344,6 +360,7 @@ function TreeRow({
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
+      {isLink && linkError && <p className="px-5 text-[11px] text-muted-foreground">{linkError}</p>}
       {isOpen && childState?.status === "loading" ? (
         <p
           className="py-0.5 pr-1 text-[11px] text-muted-foreground"
@@ -352,7 +369,7 @@ function TreeRow({
           …
         </p>
       ) : null}
-      {isOpen && childState?.status === "error" ? (
+      {!linkError && childState?.status === "error" && (isOpen || (childState.blocked && !isLink)) ? (
         <p
           className="py-0.5 pr-1 text-[11px] text-destructive"
           style={{ paddingLeft: 20 + (depth + 1) * 10 }}
@@ -466,7 +483,7 @@ export function FileTreeBody({ tree, enabled, showFolderSizes }: {
       {root?.status === "ready"
         ? root.entries.map((entry) => (
             <TreeRow
-              key={entry.relativePath}
+              key={JSON.stringify([workspace.rootId, entry.relativePath])}
               entry={entry}
               depth={0}
               workspace={workspace}

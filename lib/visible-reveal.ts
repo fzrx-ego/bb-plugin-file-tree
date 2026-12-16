@@ -30,7 +30,7 @@ export function includeRevealedChild(
   const kind: TreeEntry["kind"] =
     relativePath === target.relativePath && !target.isDirectory ? "file" : "directory";
   return [...entries, { name, relativePath, kind }].sort((left, right) => {
-    if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+    if ((left.kind === "file") !== (right.kind === "file")) return left.kind === "file" ? 1 : -1;
     return left.name.localeCompare(right.name, undefined, { sensitivity: "base" });
   });
 }

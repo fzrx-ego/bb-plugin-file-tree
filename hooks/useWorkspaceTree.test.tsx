@@ -41,6 +41,7 @@ const calls: { method: string; input: any }[] = [];
 const subscribers = new Set<(payload: unknown) => void>();
 const errors: unknown[] = [];
 let watchManager: ReturnType<typeof createDirectoryWatchManager>;
+let holdWatch: Promise<void> | null = null;
 let overrideList: ((input: any) => Promise<any>) | null = null;
 let overrideStat: ((input: any) => Promise<any>) | null = null;
 let overrideResolve: ((input: any) => Promise<any>) | null = null;
@@ -65,10 +66,12 @@ const rpc = { call: async (method: string, input: any) => {
   if (method === "confirmChatTarget") return "found";
   if (method === "listChatFolderPreview") return { entries: [] };
   if (method === "syncDirectoryWatch") {
-    const reset = await watchManager.update({ ...input, rootPath });
-    return { ok: true, reset };
+    const result = await watchManager.update({ ...input, rootPath });
+    if (holdWatch) await holdWatch;
+    return { ok: true, ...result };
   }
   if (method === "statPath") return overrideStat ? overrideStat(input) : statHostPath(rootPath, input.relativePath);
+  if (method === "resolveLink" && overrideResolve) return overrideResolve(input);
   if (method === "resolveInRoot") {
     if (overrideResolve) return overrideResolve(input);
     const target = await statHostPath(rootPath, input.path);
@@ -125,6 +128,7 @@ async function rerender() { await act(async () => { mounted!.render(createElemen
 afterEach(async () => {
   supersedeReveal();
   if (mounted) await act(async () => { mounted!.unmount(); });
+  holdWatch = null;
   freshSdkIdentities = false;
   extraChangesRpc = null;
   openExternal = undefined;
@@ -580,4 +584,69 @@ test("Open in default app delegates only remote native refusals to BB with the o
   const nativeRequests = calls.filter(({ method }) => method === "openWithDefaultApp");
   assert.deepEqual(nativeRequests.map(({ input }) => input), [remote, remote, remote, workspace]
     .map(({ rootId }) => ({ rootId, relativePath: entry.relativePath })));
+});
+
+test("link click shows inline failure, navigates on retry and restores the pinned branch", async () => {
+  await setup();
+  const { FileTreeBody } = await import("../components/FileTreeBody");
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+  await mkdir(path.join(rootPath, "Docs"));
+  const dest = { ...workspace, rootId: "root-2", rootName: "Shared", rootPath: path.join(rootPath, "Shared") };
+  overrideList = async ({ relativePath }) => relativePath === "Docs"
+    ? { entries: [{ name: "alias", relativePath: "Docs/alias", kind: "symlink" }] }
+    : listHostDirectory(rootPath, relativePath, true);
+  overrideResolve = async () => ({ ok: false, message: "Link target missing." });
+  function Panel() {
+    model = useWorkspaceTree(workspace);
+    return createElement(FileTreeBody, { tree: model, enabled: true, showFolderSizes: false });
+  }
+  await act(async () => { mounted!.render(createElement(Panel)); });
+  const click = async (title: string) => {
+    const row = document.querySelector<HTMLButtonElement>('button[title^="' + title + '"]');
+    assert.ok(row, title);
+    await act(async () => { row.click(); });
+    await flush();
+  };
+  await until(() => names().includes("Docs"));
+  await click("Docs");
+  await click("Docs/alias");
+  assert.match(document.body.textContent!, /Link target missing/);
+  assert.ok(!model.expanded.has("Docs/alias"));
+  overrideResolve = async () => ({ ok: true, relativePath: "readme.md", isDirectory: false, root: dest });
+  await act(async () => {
+    const file = await model.reveal("Docs/alias", { linkError: assert.fail });
+    assert.equal(file?.workspace.rootId, dest.rootId);
+  });
+  assert.equal(model.active?.rootId, workspace.rootId);
+  overrideResolve = async () => ({ ok: true, relativePath: "", isDirectory: true, root: dest });
+  await click("Docs/alias");
+  assert.equal(model.active?.rootId, dest.rootId);
+  await click(dest.rootPath + " —");
+  assert.equal(model.active?.rootId, workspace.rootId);
+  assert.equal(model.selected, "Docs/alias");
+  assert.ok(model.expanded.has("Docs"));
+  assert.ok(!calls.some(c => c.method === "syncDirectoryWatch" && c.input.relativePaths.includes("Docs/alias")));
+  assert.deepEqual(errors, []);
+});
+
+test("a worker reset during a change of expanded paths still reconciles the root", async () => {
+  await setup();
+  await mkdir(path.join(rootPath, "Docs"));
+  await until(() => names().includes("Docs"));
+  await flush(80);
+  watchManager.dispose();
+  watchManager = createDirectoryWatchManager(async () => {}, (e) => errors.push(e), () => ({ dispose: async () => {} }));
+  await writeFile(path.join(rootPath, "missed.md"), "");
+  let release!: () => void;
+  holdWatch = new Promise<void>(resolve => { release = resolve; });
+  // A directory change triggers a renewal without the explicit focus refresh flag.
+  const id = calls.findLast(c => c.method === "syncDirectoryWatch" && c.input.relativePaths.length)!.input.watchId;
+  await act(async () => {
+    for (const fn of subscribers) fn({ watchId: id, rootId: workspace.rootId, relativePaths: ["unrelated"] });
+  });
+  await until(() => watchManager.counts().watches === 1);
+  await act(async () => { model.toggleDir("Docs"); });
+  await act(async () => { release(); });
+  await until(() => names().includes("missed.md"));
+  assert.deepEqual(errors, []);
 });

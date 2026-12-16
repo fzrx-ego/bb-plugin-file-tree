@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.23 · 2026-12-16
+
+- Mark symbolic links with ↗ and resolve their targets only when clicked. Open linked files in preview and expand local folders in place.
+- Open external folders within configured search roots or project sources on the same host. Click the temporary root to return to the pinned folder with its expanded branches and selection.
+- Show unavailable links inline and keep other folders updating when a watched path becomes inaccessible.
+
 ## 0.19.22 · 2026-12-15
 
 - Resolve Windows drive paths, UNC paths, file URLs, and chat changes on the file's owning host; keep relative paths consistent across the tree and search index.

@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { createFakePluginHost, type ExperimentalFakeHostRpcCall } from "@get-bb/plugin-sdk/testing";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import hostEntry from "../host";
 import plugin from "../server";
+import { registerRoot } from "./roots";
+import type { RevealResult } from "../contract";
 import { type ChatCandidate, type ChatAnswer, type ChatConfirmation, type ChatTarget } from "../chat-search-contract";
 
 type Around = (rpc: ExperimentalFakeHostRpcCall, next: () => Promise<unknown>) => Promise<unknown>;
@@ -393,5 +395,40 @@ D:/Reports`);
     assert.equal(personal.workspace.rootPath, "C:\\Users\\Юрий\\Docs");
     assert.equal(personal.workspace.rootName, "Docs");
     assert.equal(personal.workspace.hostId, "host-win");
+  } finally { await f.dispose(); }
+});
+
+test("link activation is exact, host-bound and lazy, including missing links and loops", async () => {
+  const f = await setup(base => path.join(base, "shared"));
+  try {
+    const rootId = registerRoot("host-a", f.workspace);
+    const open = (relativePath: string) => f.call<RevealResult>("resolveLink", { rootId, relativePath });
+    const shared = path.join(f.base, "shared");
+    const other = path.join(f.base, "other");
+    await mkdir(path.join(shared, "docs"), { recursive: true });
+    await mkdir(other);
+    await mkdir(path.join(f.workspace, "docs"));
+    await writeFile(path.join(f.workspace, "file.md"), "local");
+    for (const [name, target] of Object.entries({
+      local: "docs", file: "file.md", outside: path.join(shared, "docs"), chain: "outside",
+      broken: "missing", loop: "loop", back: ".", private: other,
+    })) await symlink(target, path.join(f.workspace, name));
+    const listing = await f.call<{ entries: { kind: string }[] }>("listDir", { rootId, relativePath: "", showSkipped: true });
+    assert.equal(listing.entries.filter(e => e.kind === "symlink").length, 8);
+    assert.deepEqual(f.traffic.map(t => t.method), ["listDirectory"]);
+    assert.deepEqual(await open("local"), { ok: true, relativePath: "local", isDirectory: true, root: null });
+    assert.deepEqual(await open("file"), { ok: true, relativePath: "file.md", isDirectory: false, root: null });
+    for (const name of ["broken", "loop", "back", "private", "outside/nested", "docs"]) assert.equal((await open(name)).ok, false, name);
+    await assert.rejects(open("../other"));
+    f.sources.push({ path: await realpath(other), hostId: "host-b" });
+    assert.equal((await open("private")).ok, false);
+    f.sources.push({ path: await realpath(other), hostId: "host-a" });
+    assert.equal((await open("private")).ok, true);
+    const hit = await open("chain");
+    assert.ok(hit.ok && hit.root && hit.isDirectory);
+    assert.equal(hit.relativePath, "docs");
+    assert.equal(hit.root.rootPath, shared);
+    assert.equal(hit.root.hostId, "host-a");
+    assert.equal(f.traffic.filter(t => t.method === "listDirectory").length, 1);
   } finally { await f.dispose(); }
 });
