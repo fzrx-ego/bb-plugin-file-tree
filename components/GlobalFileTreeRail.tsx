@@ -10,6 +10,7 @@ import { RailResizeHandle } from "@/components/RailResizeHandle";
 import { RootPicker } from "@/components/RootPicker";
 import { TitleBarFileTreeToggle } from "@/components/TitleBarFileTreeToggle";
 import { REQUEST, requestDock } from "@/lib/review-dock-boundary";
+import { RAIL_MOTION } from "@/lib/rail-motion";
 import { acquireRailInset, syncRailInset } from "@/lib/rail-inset";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { RAIL_EVENT, initializeRailOpen, writeStoredOpen } from "@/lib/rail-state";
@@ -208,6 +209,7 @@ export function GlobalFileTreeRail() {
   // content card beside it, and its toggle joins BB's title-bar buttons.
   const framed = frame !== null && !compact;
   return <>
+    <style>{RAIL_MOTION}</style>
     {framed ? (
       <TitleBarFileTreeToggle
         open={railOpen}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.24 · 2026-12-17
+
+- Slide the file tree and resize the workspace together. Reveal the tree controls once the window buttons have moved clear.
+- Keep manual resizing immediate and respect reduced motion.
+
 ## 0.19.23 · 2026-12-16
 
 - Mark symbolic links with ↗ and resolve their targets only when clicked. Open linked files in preview and expand local folders in place.
